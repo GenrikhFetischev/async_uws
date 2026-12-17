@@ -3,14 +3,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::oneshot::Receiver;
-use uwebsockets_rs::app::{Application, NativeApp};
+use uwebsockets_rs::app::Application;
 use uwebsockets_rs::http_request::HttpRequest as SyncHttpRequest;
 use uwebsockets_rs::http_response::HttpResponseStruct;
 use uwebsockets_rs::listen_socket::ListenSocket;
 use uwebsockets_rs::us_socket_context_options::UsSocketContextOptions;
 use uwebsockets_rs::uws_loop::get_loop;
-use uwebsockets_rs::websocket::WebSocketStruct;
-use uwebsockets_rs::websocket_behavior::UpgradeContext;
 
 use crate::body_reader::BodyReader;
 use crate::data_storage::{DataStorage, SharedDataStorage};
@@ -226,10 +224,7 @@ impl<const SSL: bool> AppStruct<SSL> {
     pub fn run(&mut self) {
         self.native_app.run();
         self.loop_bridge.mark_closed();
-        LoopHandleStore::clear::<NativeApp>();
-        LoopHandleStore::clear::<HttpResponseStruct<SSL>>();
-        LoopHandleStore::clear::<UpgradeContext>();
-        LoopHandleStore::clear::<WebSocketStruct<SSL>>();
+        LoopHandleStore::clear_all();
     }
 
     pub fn listen(
@@ -242,11 +237,7 @@ impl<const SSL: bool> AppStruct<SSL> {
             let loop_bridge = self.loop_bridge.clone();
             tokio::spawn(async move {
                 let _ = shutdown_stream.await;
-                let _ = loop_bridge.defer(move || {
-                    if let Some(app) = LoopHandleStore::remove(app_token) {
-                        app.close::<SSL>();
-                    }
-                });
+                let _ = loop_bridge.close_app::<SSL>(app_token);
             });
         }
         self.native_app.listen(port as i32, handler);

@@ -167,32 +167,29 @@ async fn send_to_socket<const SSL: bool>(
     is_open: Arc<AtomicBool>,
     pending_chunks: Arc<Mutex<PendingChunks>>,
 ) -> Result<SendStatus, String> {
-    let result = match message {
-        WsMessage::Message(msg, opcode) => {
-            loop_bridge
-                .call(move || {
-                    if !is_open.load(Ordering::Relaxed) {
-                        return SendStatus::WsDisconnected;
-                    }
-                    LoopHandleStore::with(ws_token, |websocket| {
-                        websocket
-                            .send_with_options(&msg, opcode, compress, fin)
-                            .into()
-                    })
-                    .unwrap_or(SendStatus::WsDisconnected)
-                })
-                .await
-        }
-        WsMessage::Fragmented(msg, opcode, chunk_size) => {
-            let mut chunks = split_into_chunks(msg, chunk_size, opcode.clone(), compress);
-            let loop_bridge_for_chunks = loop_bridge.clone();
-            loop_bridge
-                .call(move || {
-                    if !is_open.load(Ordering::Relaxed) {
-                        return SendStatus::WsDisconnected;
-                    }
+    let loop_bridge_for_chunks = loop_bridge.clone();
+    let result = loop_bridge
+        .call(move || {
+            if !is_open.load(Ordering::Relaxed) {
+                return SendStatus::WsDisconnected;
+            }
 
-                    LoopHandleStore::with(ws_token, |websocket| {
+            match message {
+                WsMessage::Close(code, reason) => {
+                    // Remove the handle before `end()` so a synchronous `close` callback
+                    // calling `LoopHandleStore::remove` does not re-entrantly borrow the slab.
+                    let Some(websocket) = LoopHandleStore::remove(ws_token) else {
+                        return SendStatus::WsDisconnected;
+                    };
+                    websocket.end(code, reason.as_deref());
+                    SendStatus::Success
+                }
+                message => LoopHandleStore::with(ws_token, |websocket| match message {
+                    WsMessage::Message(msg, opcode) => websocket
+                        .send_with_options(&msg, opcode, compress, fin)
+                        .into(),
+                    WsMessage::Fragmented(msg, opcode, chunk_size) => {
+                        let mut chunks = split_into_chunks(msg, chunk_size, opcode, compress);
                         while let Some((chunk, opcode, compress, is_last)) = chunks.pop_front() {
                             let status = websocket.send_with_options(
                                 &chunk,
@@ -211,57 +208,20 @@ async fn send_to_socket<const SSL: bool>(
                         }
 
                         SendStatus::Success
-                    })
-                    .unwrap_or(SendStatus::WsDisconnected)
+                    }
+                    WsMessage::Ping(msg) => websocket
+                        .send_with_options(&msg.unwrap_or_default(), Opcode::Ping, false, true)
+                        .into(),
+                    WsMessage::Pong(msg) => websocket
+                        .send_with_options(&msg.unwrap_or_default(), Opcode::Pong, false, true)
+                        .into(),
+                    WsMessage::Close(..) => unreachable!(),
                 })
-                .await
-        }
+                .unwrap_or(SendStatus::WsDisconnected),
+            }
+        })
+        .await;
 
-        WsMessage::Ping(msg) => {
-            loop_bridge
-                .call(move || {
-                    if !is_open.load(Ordering::Relaxed) {
-                        return SendStatus::WsDisconnected;
-                    }
-                    LoopHandleStore::with(ws_token, |websocket| {
-                        websocket
-                            .send_with_options(&msg.unwrap_or_default(), Opcode::Ping, false, true)
-                            .into()
-                    })
-                    .unwrap_or(SendStatus::WsDisconnected)
-                })
-                .await
-        }
-        WsMessage::Pong(msg) => {
-            loop_bridge
-                .call(move || {
-                    if !is_open.load(Ordering::Relaxed) {
-                        return SendStatus::WsDisconnected;
-                    }
-                    LoopHandleStore::with(ws_token, |websocket| {
-                        websocket
-                            .send_with_options(&msg.unwrap_or_default(), Opcode::Pong, false, true)
-                            .into()
-                    })
-                    .unwrap_or(SendStatus::WsDisconnected)
-                })
-                .await
-        }
-        WsMessage::Close(code, reason) => {
-            loop_bridge
-                .call(move || {
-                    if !is_open.load(Ordering::Relaxed) {
-                        return SendStatus::WsDisconnected;
-                    }
-                    LoopHandleStore::with(ws_token, |websocket| {
-                        websocket.end(code, reason.as_deref());
-                        SendStatus::Success
-                    })
-                    .unwrap_or(SendStatus::WsDisconnected)
-                })
-                .await
-        }
-    };
     result.map_err(|err| err.to_string())
 }
 

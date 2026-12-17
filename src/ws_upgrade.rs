@@ -4,13 +4,11 @@
 //! route handlers and WebSocket upgrade hooks each receive a focused,
 //! compile-time-safe handle.
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use log::debug;
-use tokio::sync::mpsc::unbounded_channel;
 use uwebsockets_rs::http_response::HttpResponseStruct;
 use uwebsockets_rs::websocket_behavior::UpgradeContext;
 
@@ -20,8 +18,7 @@ use crate::http_request::HttpRequest;
 use crate::loop_bridge::{
     EventLoopBridge, LoopExecutor, LoopHandleStore, LoopToken, UwsLoopAdapter,
 };
-use crate::ws_behavior::{WsPerSocketUserData, WsPerSocketUserDataStorage};
-use crate::ws_message::{PendingChunks, WsMessage};
+use crate::ws_session::WsLoopState;
 
 // ---------------------------------------------------------------------------
 // UpgradeOps seam (production NativeUpgradeOps + test fakes)
@@ -52,8 +49,8 @@ struct NativeUpgradeOps<const SSL: bool> {
     upgrade_ctx_token: LoopToken<UpgradeContext>,
     is_aborted: Arc<AtomicBool>,
     data_storage: SharedDataStorage,
-    per_socket_data_storage: WsPerSocketUserDataStorage,
-    loop_bridge: EventLoopBridge<UwsLoopAdapter>,
+    max_backpressure: usize,
+    inbound_channel_capacity: usize,
 }
 
 impl<const SSL: bool> UpgradeOps for NativeUpgradeOps<SSL> {
@@ -78,46 +75,19 @@ impl<const SSL: bool> UpgradeOps for NativeUpgradeOps<SSL> {
             return;
         };
 
-        let (sink, stream) = unbounded_channel::<WsMessage>();
-        let mut boxed_user_data = Box::new(WsPerSocketUserData {
-            sink,
-            id: None,
-            stream: Some(stream),
-            storage: Arc::clone(&self.per_socket_data_storage),
-            is_open: Arc::new(AtomicBool::new(true)),
-            shared_data_storage: Arc::clone(&self.data_storage),
-            custom_user_data: user_data.unwrap_or_default(),
-            pending_chunks: Arc::new(Mutex::new(PendingChunks {
-                chunks: VecDeque::new(),
-                loop_bridge: self.loop_bridge.clone(),
-            })),
-            ws_token: None,
-        });
-
-        let user_data_ptr: *mut WsPerSocketUserData = &mut *boxed_user_data;
-        let user_data_id = user_data_ptr as usize;
-        boxed_user_data.id = Some(user_data_id);
-
-        {
-            let mut storage = self
-                .per_socket_data_storage
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            storage.insert(user_data_id, boxed_user_data);
-        }
-
-        // SAFETY: `boxed_user_data` is heap-allocated and remains pinned at
-        // `user_data_ptr` inside `per_socket_data_storage` until the WebSocket
-        // `close` callback removes it. We are on the single-threaded Event Loop
-        // thread and hold unique access before handing the pointer to uWS.
-        let user_data_ref = unsafe { &mut *user_data_ptr };
+        let loop_state = WsLoopState::<SSL>::new(
+            self.max_backpressure,
+            self.inbound_channel_capacity,
+            Arc::clone(&self.data_storage),
+            user_data.unwrap_or_default(),
+        );
 
         response.upgrade(
             &ws_key,
             ws_protocol.as_deref(),
             ws_extensions.as_deref(),
             ctx,
-            Some(user_data_ref),
+            Some(loop_state),
         );
     }
 
@@ -186,8 +156,9 @@ impl<const SSL: bool> WsUpgrade<SSL, UwsLoopAdapter> {
         request: HttpRequest,
         upgrade_ctx: UpgradeContext,
         data_storage: SharedDataStorage,
-        per_socket_data_storage: WsPerSocketUserDataStorage,
         loop_bridge: EventLoopBridge<UwsLoopAdapter>,
+        max_backpressure: usize,
+        inbound_channel_capacity: usize,
     ) -> Self {
         let is_aborted = Arc::new(AtomicBool::new(false));
         let res_token = LoopHandleStore::insert(native_res);
@@ -207,8 +178,8 @@ impl<const SSL: bool> WsUpgrade<SSL, UwsLoopAdapter> {
             upgrade_ctx_token: ctx_token,
             is_aborted: Arc::clone(&is_aborted),
             data_storage: Arc::clone(&data_storage),
-            per_socket_data_storage,
-            loop_bridge: loop_bridge.clone(),
+            max_backpressure,
+            inbound_channel_capacity,
         });
 
         Self {
@@ -358,6 +329,7 @@ impl<const SSL: bool, E: LoopExecutor> Drop for WsUpgrade<SSL, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use crate::data_storage::DataStorage;
     use crate::loop_bridge::TestLoopExecutor;
 

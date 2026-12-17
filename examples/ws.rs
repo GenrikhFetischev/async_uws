@@ -8,10 +8,7 @@ use async_uws::data_storage::DataStorage;
 use async_uws::uwebsockets_rs::CompressOptions;
 use async_uws::uwebsockets_rs::Opcode;
 use async_uws::uwebsockets_rs::UsSocketContextOptions;
-use async_uws::websocket::Websocket;
-use async_uws::ws_behavior::WsRouteSettings;
-use async_uws::ws_message::WsMessage;
-use async_uws::WsUpgrade;
+use async_uws::{WebSocketSession, WsMessage, WsRouteSettings, WsUpgrade};
 
 #[derive(Clone)]
 struct SharedData {
@@ -45,14 +42,15 @@ async fn main() {
     let compressor: u32 = CompressOptions::SharedCompressor.into();
     let decompressor: u32 = CompressOptions::SharedDecompressor.into();
     let route_settings = WsRouteSettings {
-        compression: Some(compressor | decompressor),
-        max_payload_length: Some(1024),
-        idle_timeout: Some(800),
-        max_backpressure: Some(10),
-        close_on_backpressure_limit: Some(false),
-        reset_idle_timeout_on_send: Some(true),
-        send_pings_automatically: Some(true),
-        max_lifetime: Some(111),
+        compression: compressor | decompressor,
+        max_payload_length: 1024,
+        idle_timeout: 800,
+        max_backpressure: 1024,
+        close_on_backpressure_limit: false,
+        reset_idle_timeout_on_send: true,
+        send_pings_automatically: true,
+        max_lifetime: 111,
+        ..WsRouteSettings::default()
     };
     app.data(shared_data);
     app.data(b_sink);
@@ -65,7 +63,7 @@ async fn main() {
             let status = ws.send("hello".into()).await;
             println!("Send status: {status:#?}");
 
-            while let Some(msg) = ws.stream.recv().await {
+            while let Some(msg) = ws.recv().await {
                 println!("{msg:#?}");
                 if let WsMessage::Message(data, _) = msg {
                     println!("{data:#?}");
@@ -130,7 +128,7 @@ struct UpgradeReqInfo {
     full_url: String,
     headers: Vec<(String, String)>,
 }
-async fn handler_ws(mut ws: Websocket<false>) {
+async fn handler_ws(mut ws: WebSocketSession<false>) {
     let data = ws.data::<SharedData>().unwrap();
     println!("!!! Global Shared data: {}", data.data);
     let per_connection_data = ws.connection_data::<UpgradeReqInfo>().unwrap();
@@ -139,7 +137,7 @@ async fn handler_ws(mut ws: Websocket<false>) {
         per_connection_data.full_url, per_connection_data.headers
     );
 
-    while let Some(msg) = ws.stream.recv().await {
+    while let Some(msg) = ws.recv().await {
         match msg {
             WsMessage::Message(bin, opcode) => {
                 if opcode == Opcode::Text {
@@ -180,11 +178,11 @@ async fn handler_ws(mut ws: Websocket<false>) {
     println!("Done with that websocket!");
 }
 
-async fn ws_split(ws: Websocket<false>) {
-    let (sink, mut stream) = ws.split();
+async fn ws_split(ws: WebSocketSession<false>) {
+    let (sender, mut receiver) = ws.split();
     tokio::spawn(async move {
         loop {
-            if let Err(e) = sink.send(("Hello! I'm timer".into(), false, true)) {
+            if let Err(e) = sender.send("Hello! I'm timer".into()).await {
                 println!("Error send to socket:{e:#?}");
                 break;
             }
@@ -193,7 +191,7 @@ async fn ws_split(ws: Websocket<false>) {
         }
     });
 
-    while let Some(message) = stream.recv().await {
+    while let Some(message) = receiver.recv().await {
         println!("Incoming: {message:#?}")
     }
 }

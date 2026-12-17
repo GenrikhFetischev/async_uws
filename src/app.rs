@@ -13,8 +13,7 @@ use crate::data_storage::{DataStorage, SharedDataStorage};
 use crate::http_exchange::{HttpExchange, DEFAULT_MAX_BODY_SIZE};
 use crate::http_request::HttpRequest;
 use crate::loop_bridge::{EventLoopBridge, LoopHandleStore};
-use crate::websocket::Websocket;
-use crate::ws_behavior::{WebsocketBehavior, WsPerSocketUserDataStorage, WsRouteSettings};
+use crate::ws_session::{build_ws_behavior, WebSocketSession, WsRouteSettings};
 use crate::ws_upgrade::WsUpgrade;
 
 pub type App = AppStruct<false>;
@@ -25,7 +24,6 @@ pub struct AppStruct<const SSL: bool> {
     global_data_storage: Option<SharedDataStorage>,
     loop_bridge: EventLoopBridge,
     native_app: Application<SSL>,
-    ws_per_connection_user_data_storage: WsPerSocketUserDataStorage,
     shutdown_stream: Option<Receiver<()>>,
     max_body_size: usize,
 }
@@ -43,7 +41,6 @@ impl<const SSL: bool> AppStruct<SSL> {
             global_data_storage: Default::default(),
             loop_bridge,
             native_app,
-            ws_per_connection_user_data_storage: Default::default(),
             shutdown_stream,
             max_body_size: DEFAULT_MAX_BODY_SIZE,
         }
@@ -88,19 +85,18 @@ impl<const SSL: bool> AppStruct<SSL> {
         upgrade_hook: U,
     ) -> &mut Self
     where
-        T: (Fn(Websocket<SSL>) -> W) + 'static + Send + Sync + Clone,
+        T: (Fn(WebSocketSession<SSL>) -> W) + 'static + Send + Sync + Clone,
         W: Future<Output = ()> + 'static + Send,
         U: Fn(WsUpgrade<SSL>) + 'static + Send + Sync + Clone,
     {
-        let ws_behavior = WebsocketBehavior::new(
+        let ws_behavior = build_ws_behavior(
             route_settings,
             self.loop_bridge.clone(),
-            self.ws_per_connection_user_data_storage.clone(),
             connection_handler,
             upgrade_hook,
             self.get_shared_data_storage(),
         );
-        self.native_app.ws(pattern, ws_behavior.native_ws_behaviour);
+        self.native_app.ws(pattern, ws_behavior);
         self
     }
 

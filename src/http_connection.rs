@@ -6,51 +6,46 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc::{unbounded_channel, Receiver};
 use uwebsockets_rs::http_response::HttpResponseStruct;
-use uwebsockets_rs::uws_loop::{loop_defer, UwsLoop};
 use uwebsockets_rs::websocket_behavior::UpgradeContext;
 
 use crate::body_reader::{BodyChunk, BodyReader};
 use crate::data_storage::SharedDataStorage;
 use crate::http_request::HttpRequest;
-use crate::loop_defer_future::LoopDeferFuture;
+use crate::loop_bridge::{EventLoopBridge, LoopHandleStore, LoopToken};
 use crate::ws_behavior::{WsPerSocketUserData, WsPerSocketUserDataStorage};
 use crate::ws_message::{PendingChunks, WsMessage};
 
 pub struct HttpConnection<const SSL: bool> {
-    pub(crate) native: Option<HttpResponseStruct<SSL>>,
-    pub(crate) uws_loop: UwsLoop,
+    pub(crate) response_token: LoopToken<HttpResponseStruct<SSL>>,
+    pub(crate) loop_bridge: EventLoopBridge,
     pub(crate) body_reader: Option<BodyReader<SSL>>,
     pub is_aborted: Arc<AtomicBool>,
     data_storage: SharedDataStorage,
     per_socket_data_storage: Option<WsPerSocketUserDataStorage>,
-    upgrade_context: Option<UpgradeContext>,
+    upgrade_ctx_token: Option<LoopToken<UpgradeContext>>,
     headers: Option<Vec<(String, String)>>,
     response_status: Option<String>,
 }
 
-unsafe impl<const SSL: bool> Sync for HttpConnection<SSL> {}
-
-unsafe impl<const SSL: bool> Send for HttpConnection<SSL> {}
-
 impl<const SSL: bool> HttpConnection<SSL> {
-    pub fn new(
-        native_response: HttpResponseStruct<SSL>,
-        uws_loop: UwsLoop,
+    pub(crate) fn new(
+        response_token: LoopToken<HttpResponseStruct<SSL>>,
+        loop_bridge: EventLoopBridge,
         is_aborted: Arc<AtomicBool>,
         data_storage: SharedDataStorage,
         body_reader: Option<BodyReader<SSL>>,
         // Will be not None only for upgrade requests
         per_socket_data_storage: Option<WsPerSocketUserDataStorage>,
         // Will be not None only for upgrade requests
-        upgrade_context: Option<UpgradeContext>,
+        upgrade_ctx_token: Option<LoopToken<UpgradeContext>>,
     ) -> Self {
         HttpConnection {
-            native: Some(native_response),
+            response_token,
             is_aborted,
-            uws_loop,
+            loop_bridge,
             data_storage,
             per_socket_data_storage,
-            upgrade_context,
+            upgrade_ctx_token,
             body_reader,
             headers: None,
             response_status: None,
@@ -79,26 +74,40 @@ impl<const SSL: bool> HttpConnection<SSL> {
     }
 
     pub async fn end(self, data: Option<Vec<u8>>, close_connection: bool) {
-        let callback = move || {
-            let connection = self.native.unwrap();
-            if let Some(status) = self.response_status.as_ref() {
-                connection.write_status(status);
-            }
+        let response_token = self.response_token;
+        let upgrade_ctx_token = self.upgrade_ctx_token;
+        let response_status = self.response_status;
+        let headers = self.headers;
 
-            if let Some(headers) = self.headers {
-                for (key, value) in headers.iter() {
-                    connection.write_header(key, value);
+        let _ = self
+            .loop_bridge
+            .call(move || {
+                if let Some(ctx_token) = upgrade_ctx_token {
+                    LoopHandleStore::remove(ctx_token);
                 }
-            }
+                let Some(connection) = LoopHandleStore::remove(response_token) else {
+                    debug!("[async_uws] HTTP response already ended or aborted");
+                    return;
+                };
 
-            if data.is_some() {
-                let response = data.as_deref();
-                connection.end(response, close_connection);
-            } else {
-                connection.end_without_body(close_connection);
-            }
-        };
-        LoopDeferFuture::new(callback, self.uws_loop).await;
+                if let Some(status) = response_status.as_ref() {
+                    connection.write_status(status);
+                }
+
+                if let Some(headers) = headers {
+                    for (key, value) in headers.iter() {
+                        connection.write_header(key, value);
+                    }
+                }
+
+                if data.is_some() {
+                    let response = data.as_deref();
+                    connection.end(response, close_connection);
+                } else {
+                    connection.end_without_body(close_connection);
+                }
+            })
+            .await;
     }
 
     pub fn write_status(&mut self, status: String) {
@@ -113,12 +122,15 @@ impl<const SSL: bool> HttpConnection<SSL> {
         }
     }
 
-    pub fn has_responded(&self) -> bool {
-        if let Some(response) = self.native.as_ref() {
-            response.has_responded()
-        } else {
-            true
-        }
+    pub async fn has_responded(&self) -> bool {
+        let response_token = self.response_token;
+        self.loop_bridge
+            .call(move || {
+                LoopHandleStore::with(response_token, |response| response.has_responded())
+                    .unwrap_or(true)
+            })
+            .await
+            .unwrap_or(true)
     }
 
     pub fn upgrade(
@@ -141,8 +153,9 @@ impl<const SSL: bool> HttpConnection<SSL> {
             custom_user_data: user_data.unwrap_or_default(),
             pending_chunks: Arc::new(Mutex::new(PendingChunks {
                 chunks: VecDeque::new(),
-                uws_loop: self.uws_loop,
+                loop_bridge: self.loop_bridge.clone(),
             })),
+            ws_token: None,
         };
 
         let mut user_data = Box::new(user_data);
@@ -154,7 +167,10 @@ impl<const SSL: bool> HttpConnection<SSL> {
             storage.insert(user_data_id, user_data);
         }
 
+        let response_token = self.response_token;
+        let upgrade_ctx_token = self.upgrade_ctx_token;
         let is_aborted = self.is_aborted.clone();
+        let storage_for_callback = ws_per_socket_data_storage.clone();
         let callback = move || {
             let user_data_ptr = user_data_id as *mut WsPerSocketUserData;
             let mut non_null =
@@ -166,20 +182,39 @@ impl<const SSL: bool> HttpConnection<SSL> {
 
             if is_aborted.load(Ordering::SeqCst) {
                 debug!("[async_uws] Upgrade request is aborted");
-                let mut storage = ws_per_socket_data_storage.lock().unwrap();
+                LoopHandleStore::remove(response_token);
+                if let Some(ctx_token) = upgrade_ctx_token {
+                    LoopHandleStore::remove(ctx_token);
+                }
+                let mut storage = storage_for_callback.lock().unwrap();
                 storage.remove(&user_data_id);
                 return;
             }
-            self.native.unwrap().upgrade(
+
+            let (Some(response), Some(ctx)) = (
+                LoopHandleStore::remove(response_token),
+                upgrade_ctx_token.and_then(LoopHandleStore::remove),
+            ) else {
+                debug!("[async_uws] Upgrade response or context already invalidated");
+                let mut storage = storage_for_callback.lock().unwrap();
+                storage.remove(&user_data_id);
+                return;
+            };
+
+            response.upgrade(
                 &ws_key_string,
                 ws_protocol,
                 ws_extensions,
-                self.upgrade_context.unwrap(),
+                ctx,
                 Some(user_data_ref),
             );
         };
 
-        loop_defer(self.uws_loop, callback)
+        if self.loop_bridge.defer(callback).is_err() {
+            debug!("[async_uws] Event loop closed before upgrade could be scheduled");
+            let mut storage = ws_per_socket_data_storage.lock().unwrap();
+            storage.remove(&user_data_id);
+        }
     }
 
     pub fn default_upgrade(req: HttpRequest, res: HttpConnection<SSL>) {

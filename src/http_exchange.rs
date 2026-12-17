@@ -488,7 +488,6 @@ impl<const SSL: bool> HttpExchange<SSL, UwsLoopAdapter> {
     ///
     /// Registers `on_aborted` (and `on_data` when `request.expects_body()`)
     /// directly on the native response and stores it in [`LoopHandleStore`].
-    #[allow(dead_code)]
     pub(crate) fn from_native(
         native_res: HttpResponseStruct<SSL>,
         request: HttpRequest,

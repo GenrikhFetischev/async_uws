@@ -14,11 +14,11 @@ use uwebsockets_rs::websocket_behavior::{
 };
 
 use crate::data_storage::SharedDataStorage;
-use crate::http_connection::HttpConnection;
 use crate::http_request::HttpRequest;
 use crate::loop_bridge::{EventLoopBridge, LoopHandleStore, LoopToken};
 use crate::websocket::Websocket;
 use crate::ws_message::{PendingChunks, WsMessage};
+use crate::ws_upgrade::WsUpgrade;
 
 pub type SharedWsPerSocketUserData = Box<WsPerSocketUserData>;
 pub type WsPerSocketUserDataStorage = Arc<Mutex<HashMap<usize, SharedWsPerSocketUserData>>>;
@@ -92,7 +92,7 @@ impl<const SSL: bool> WebsocketBehavior<SSL> {
     ) -> Self
     where
         H: (Fn(Websocket<SSL>) -> R) + 'static + Send + Sync + Clone,
-        U: Fn(HttpRequest, HttpConnection<SSL>) + 'static + Send + Sync + Clone,
+        U: Fn(WsUpgrade<SSL>) + 'static + Send + Sync + Clone,
         R: Future<Output = ()> + 'static + Send,
     {
         let loop_bridge_upgrade = loop_bridge.clone();
@@ -110,29 +110,16 @@ impl<const SSL: bool> WebsocketBehavior<SSL> {
                 move |res: HttpResponseStruct<SSL>,
                       mut req: SyncHttpRequest,
                       ctx: UpgradeContext| {
-                    let is_aborted = Arc::new(AtomicBool::new(false));
-                    let is_aborted_to_move = is_aborted.clone();
-                    let res_token = LoopHandleStore::insert(res);
-                    let ctx_token = LoopHandleStore::insert(ctx);
-                    LoopHandleStore::with_mut(res_token, |res| {
-                        res.on_aborted(move || {
-                            is_aborted_to_move.store(true, Ordering::Relaxed);
-                            LoopHandleStore::remove(res_token);
-                            LoopHandleStore::remove(ctx_token);
-                        });
-                    });
-
                     let req = HttpRequest::from(&mut req);
-                    let res = HttpConnection::<SSL>::new(
-                        res_token,
-                        loop_bridge_upgrade.clone(),
-                        is_aborted,
+                    let upgrade = WsUpgrade::<SSL>::from_native(
+                        res,
+                        req,
+                        ctx,
                         global_data_storage.clone(),
-                        None,
-                        Some(ws_per_socket_data_storage.clone()),
-                        Some(ctx_token),
+                        ws_per_socket_data_storage.clone(),
+                        loop_bridge_upgrade.clone(),
                     );
-                    upgrade_hook(req, res);
+                    upgrade_hook(upgrade);
                 },
             )),
             open: Some(Box::new(move |mut ws_connection| {

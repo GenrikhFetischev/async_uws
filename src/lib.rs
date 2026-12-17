@@ -5,11 +5,13 @@ pub mod http_request;
 pub mod websocket;
 pub mod ws_behavior;
 pub mod ws_message;
+pub mod ws_session;
 pub mod ws_upgrade;
 #[doc(hidden)]
 pub mod loop_bridge;
 
 pub use http_exchange::{BodyStream, HttpError, HttpExchange};
+pub use ws_session::WsError;
 pub use ws_upgrade::WsUpgrade;
 
 pub mod uwebsockets_rs {

@@ -1,20 +1,22 @@
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use tokio::sync::oneshot::Receiver;
-use uwebsockets_rs::app::Application as NativeApp;
-use uwebsockets_rs::app_close::app_close;
+use uwebsockets_rs::app::{Application, NativeApp};
 use uwebsockets_rs::http_request::HttpRequest as SyncHttpRequest;
 use uwebsockets_rs::http_response::HttpResponseStruct;
 use uwebsockets_rs::listen_socket::ListenSocket;
 use uwebsockets_rs::us_socket_context_options::UsSocketContextOptions;
-use uwebsockets_rs::uws_loop::{get_loop, UwsLoop};
+use uwebsockets_rs::uws_loop::get_loop;
+use uwebsockets_rs::websocket::WebSocketStruct;
+use uwebsockets_rs::websocket_behavior::UpgradeContext;
 
 use crate::body_reader::BodyReader;
 use crate::data_storage::{DataStorage, SharedDataStorage};
-use crate::http_request::HttpRequest;
 use crate::http_connection::HttpConnection;
+use crate::http_request::HttpRequest;
+use crate::loop_bridge::{EventLoopBridge, LoopHandleStore};
 use crate::send_ptr::SendPtr;
 use crate::websocket::Websocket;
 use crate::ws_behavior::{WebsocketBehavior, WsPerSocketUserDataStorage, WsRouteSettings};
@@ -25,8 +27,8 @@ pub type AppSSL = AppStruct<true>;
 pub struct AppStruct<const SSL: bool> {
     data_storage: Option<DataStorage>,
     global_data_storage: Option<SharedDataStorage>,
-    uws_loop: UwsLoop,
-    native_app: NativeApp<SSL>,
+    loop_bridge: EventLoopBridge,
+    native_app: Application<SSL>,
     ws_per_connection_user_data_storage: WsPerSocketUserDataStorage,
     shutdown_stream: Option<Receiver<()>>,
 }
@@ -37,11 +39,12 @@ impl<const SSL: bool> AppStruct<SSL> {
         shutdown_stream: Option<Receiver<()>>,
     ) -> Self {
         let uws_loop = get_loop();
-        let native_app = NativeApp::<SSL>::new(sockets_config);
+        let loop_bridge = EventLoopBridge::from_uws_loop(uws_loop);
+        let native_app = Application::<SSL>::new(sockets_config);
         AppStruct {
             data_storage: Some(Default::default()),
             global_data_storage: Default::default(),
-            uws_loop,
+            loop_bridge,
             native_app,
             ws_per_connection_user_data_storage: Default::default(),
             shutdown_stream,
@@ -84,7 +87,7 @@ impl<const SSL: bool> AppStruct<SSL> {
     {
         let ws_behavior = WebsocketBehavior::new(
             route_settings,
-            self.uws_loop,
+            self.loop_bridge.clone(),
             self.ws_per_connection_user_data_storage.clone(),
             connection_handler,
             upgrade_hook,
@@ -99,8 +102,11 @@ impl<const SSL: bool> AppStruct<SSL> {
         T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
-        let internal_handler =
-            wrap_http_handler(handler, self.uws_loop, self.get_shared_data_storage());
+        let internal_handler = wrap_http_handler(
+            handler,
+            self.loop_bridge.clone(),
+            self.get_shared_data_storage(),
+        );
         self.native_app.get(pattern, internal_handler);
         self
     }
@@ -110,8 +116,11 @@ impl<const SSL: bool> AppStruct<SSL> {
         T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
-        let internal_handler =
-            wrap_http_handler(handler, self.uws_loop, self.get_shared_data_storage());
+        let internal_handler = wrap_http_handler(
+            handler,
+            self.loop_bridge.clone(),
+            self.get_shared_data_storage(),
+        );
         self.native_app.post(pattern, internal_handler);
         self
     }
@@ -121,8 +130,11 @@ impl<const SSL: bool> AppStruct<SSL> {
         T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
-        let internal_handler =
-            wrap_http_handler(handler, self.uws_loop, self.get_shared_data_storage());
+        let internal_handler = wrap_http_handler(
+            handler,
+            self.loop_bridge.clone(),
+            self.get_shared_data_storage(),
+        );
         self.native_app.patch(pattern, internal_handler);
         self
     }
@@ -132,8 +144,11 @@ impl<const SSL: bool> AppStruct<SSL> {
         T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
-        let internal_handler =
-            wrap_http_handler(handler, self.uws_loop, self.get_shared_data_storage());
+        let internal_handler = wrap_http_handler(
+            handler,
+            self.loop_bridge.clone(),
+            self.get_shared_data_storage(),
+        );
         self.native_app.delete(pattern, internal_handler);
         self
     }
@@ -143,8 +158,11 @@ impl<const SSL: bool> AppStruct<SSL> {
         T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
-        let internal_handler =
-            wrap_http_handler(handler, self.uws_loop, self.get_shared_data_storage());
+        let internal_handler = wrap_http_handler(
+            handler,
+            self.loop_bridge.clone(),
+            self.get_shared_data_storage(),
+        );
         self.native_app.options(pattern, internal_handler);
         self
     }
@@ -154,8 +172,11 @@ impl<const SSL: bool> AppStruct<SSL> {
         T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
-        let internal_handler =
-            wrap_http_handler(handler, self.uws_loop, self.get_shared_data_storage());
+        let internal_handler = wrap_http_handler(
+            handler,
+            self.loop_bridge.clone(),
+            self.get_shared_data_storage(),
+        );
         self.native_app.put(pattern, internal_handler);
         self
     }
@@ -165,8 +186,11 @@ impl<const SSL: bool> AppStruct<SSL> {
         T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
-        let internal_handler =
-            wrap_http_handler(handler, self.uws_loop, self.get_shared_data_storage());
+        let internal_handler = wrap_http_handler(
+            handler,
+            self.loop_bridge.clone(),
+            self.get_shared_data_storage(),
+        );
         self.native_app.trace(pattern, internal_handler);
         self
     }
@@ -176,8 +200,11 @@ impl<const SSL: bool> AppStruct<SSL> {
         T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
-        let internal_handler =
-            wrap_http_handler(handler, self.uws_loop, self.get_shared_data_storage());
+        let internal_handler = wrap_http_handler(
+            handler,
+            self.loop_bridge.clone(),
+            self.get_shared_data_storage(),
+        );
         self.native_app.connect(pattern, internal_handler);
         self
     }
@@ -187,14 +214,22 @@ impl<const SSL: bool> AppStruct<SSL> {
         T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
-        let internal_handler =
-            wrap_http_handler(handler, self.uws_loop, self.get_shared_data_storage());
+        let internal_handler = wrap_http_handler(
+            handler,
+            self.loop_bridge.clone(),
+            self.get_shared_data_storage(),
+        );
         self.native_app.any(pattern, internal_handler);
         self
     }
 
     pub fn run(&mut self) {
         self.native_app.run();
+        self.loop_bridge.mark_closed();
+        LoopHandleStore::clear::<NativeApp>();
+        LoopHandleStore::clear::<HttpResponseStruct<SSL>>();
+        LoopHandleStore::clear::<UpgradeContext>();
+        LoopHandleStore::clear::<WebSocketStruct<SSL>>();
     }
 
     pub fn listen(
@@ -202,22 +237,26 @@ impl<const SSL: bool> AppStruct<SSL> {
         port: u16,
         handler: Option<impl FnOnce(ListenSocket) + Unpin + 'static>,
     ) -> &mut Self {
-        let shutdown_stream = self.shutdown_stream.take();
-        let native = self.native_app.get_native_app();
-        tokio::spawn(async move {
-            if let Some(stream) = shutdown_stream {
-                let _ = stream.await;
-                app_close::<SSL>(native);
-            }
-        });
+        if let Some(shutdown_stream) = self.shutdown_stream.take() {
+            let app_token = LoopHandleStore::insert(self.native_app.get_native_app());
+            let loop_bridge = self.loop_bridge.clone();
+            tokio::spawn(async move {
+                let _ = shutdown_stream.await;
+                let _ = loop_bridge.defer(move || {
+                    if let Some(app) = LoopHandleStore::remove(app_token) {
+                        app.close::<SSL>();
+                    }
+                });
+            });
+        }
         self.native_app.listen(port as i32, handler);
         self
     }
 }
 
-pub fn wrap_http_handler<T, R, const SSL: bool>(
+pub(crate) fn wrap_http_handler<T, R, const SSL: bool>(
     handler: T,
-    uws_loop: UwsLoop,
+    loop_bridge: EventLoopBridge,
     data_storage: SharedDataStorage,
 ) -> Box<dyn Fn(HttpResponseStruct<SSL>, SyncHttpRequest)>
 where
@@ -231,27 +270,33 @@ where
 
     let handler = move |mut res: HttpResponseStruct<SSL>, mut req: SyncHttpRequest| {
         let data_storage = data_storage.clone();
-        let is_aborted = Arc::new(AtomicBool::new(false));
-        let is_aborted_to_move = is_aborted.clone();
-        res.on_aborted(move || {
-            is_aborted_to_move.store(true, Ordering::Relaxed);
-        });
+        let loop_bridge = loop_bridge.clone();
 
         let async_http_request = HttpRequest::from(&mut req);
         let does_have_body = async_http_request.get_header("content-length").is_some();
 
         let body_reader = if does_have_body {
-            Some(BodyReader::new(res.clone()))
+            Some(BodyReader::new(&mut res))
         } else {
             None
         };
 
+        let is_aborted = Arc::new(AtomicBool::new(false));
+        let is_aborted_to_move = is_aborted.clone();
+        let res_token = LoopHandleStore::insert(res);
+        LoopHandleStore::with_mut(res_token, |res| {
+            res.on_aborted(move || {
+                is_aborted_to_move.store(true, Ordering::Relaxed);
+                LoopHandleStore::remove(res_token);
+            });
+        });
+
         tokio::spawn(async move {
             let res = HttpConnection::new(
-                res,
-                uws_loop,
+                res_token,
+                loop_bridge,
                 is_aborted,
-                data_storage.clone(),
+                data_storage,
                 body_reader,
                 None,
                 None,

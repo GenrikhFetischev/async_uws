@@ -15,7 +15,7 @@ pub struct BodyReader<const SSL: bool> {
 }
 
 impl<const SSL: bool> BodyReader<SSL> {
-    pub fn new(mut response: HttpResponseStruct<SSL>) -> Self {
+    pub fn new(response: &mut HttpResponseStruct<SSL>) -> Self {
         let (sink, stream) = mpsc::channel(1);
         response.on_data(move |chunk, end| {
             let chunk = chunk.to_vec();

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
-use uwebsockets_rs::uws_loop::UwsLoop;
 use uwebsockets_rs::websocket::Opcode;
+
+use crate::loop_bridge::EventLoopBridge;
 
 #[derive(Clone, Debug)]
 pub enum WsMessage {
@@ -98,7 +99,6 @@ impl From<&[u8]> for WsMessage {
 
 #[derive(Debug)]
 pub struct PendingChunks {
-    pub uws_loop: UwsLoop,
+    pub(crate) loop_bridge: EventLoopBridge,
     pub chunks: VecDeque<(Vec<u8>, Opcode, bool, bool)>,
 }
-unsafe impl Send for PendingChunks {}

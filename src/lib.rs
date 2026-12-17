@@ -8,7 +8,6 @@ pub mod ws_behavior;
 pub mod ws_message;
 mod body_reader;
 pub(crate) mod loop_bridge;
-mod loop_defer_future;
 
 pub mod uwebsockets_rs {
   pub use uwebsockets_rs::listen_socket::ListenSocket;

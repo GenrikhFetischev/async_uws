@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use uwebsockets_rs::http_request::HttpRequest as SyncHttpRequest;
 use uwebsockets_rs::http_response::HttpResponseStruct;
-use uwebsockets_rs::uws_loop::{loop_defer, UwsLoop};
 
 use uwebsockets_rs::websocket::{Opcode, SendStatus as NativeSendStatus, WebSocketStruct};
 use uwebsockets_rs::websocket_behavior::{
@@ -16,6 +16,7 @@ use uwebsockets_rs::websocket_behavior::{
 use crate::data_storage::SharedDataStorage;
 use crate::http_connection::HttpConnection;
 use crate::http_request::HttpRequest;
+use crate::loop_bridge::{EventLoopBridge, LoopHandleStore, LoopToken};
 use crate::websocket::Websocket;
 use crate::ws_message::{PendingChunks, WsMessage};
 
@@ -32,6 +33,19 @@ pub struct WsPerSocketUserData {
     pub(crate) shared_data_storage: SharedDataStorage,
     pub(crate) custom_user_data: SharedDataStorage,
     pub(crate) pending_chunks: Arc<Mutex<PendingChunks>>,
+    pub(crate) ws_token: Option<Box<dyn Any + Send + Sync>>,
+}
+
+impl WsPerSocketUserData {
+    pub(crate) fn set_ws_token<const SSL: bool>(&mut self, token: LoopToken<WebSocketStruct<SSL>>) {
+        self.ws_token = Some(Box::new(token));
+    }
+
+    pub(crate) fn ws_token<const SSL: bool>(&self) -> Option<LoopToken<WebSocketStruct<SSL>>> {
+        self.ws_token
+            .as_ref()
+            .and_then(|t| t.downcast_ref::<LoopToken<WebSocketStruct<SSL>>>().copied())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -68,9 +82,9 @@ pub struct WebsocketBehavior<const SSL: bool> {
 }
 
 impl<const SSL: bool> WebsocketBehavior<SSL> {
-    pub fn new<H, R, U>(
+    pub(crate) fn new<H, R, U>(
         settings: WsRouteSettings,
-        uws_loop: UwsLoop,
+        loop_bridge: EventLoopBridge,
         ws_per_socket_data_storage: WsPerSocketUserDataStorage,
         handler: H,
         upgrade_hook: U,
@@ -81,6 +95,8 @@ impl<const SSL: bool> WebsocketBehavior<SSL> {
         U: Fn(HttpRequest, HttpConnection<SSL>) + 'static + Send + Sync + Clone,
         R: Future<Output = ()> + 'static + Send,
     {
+        let loop_bridge_upgrade = loop_bridge.clone();
+        let loop_bridge_open = loop_bridge;
         let native_ws_behaviour = NativeWebSocketBehavior {
             compression: settings.compression.unwrap_or_default(),
             max_payload_length: settings.max_payload_length.unwrap_or_default(),
@@ -91,34 +107,43 @@ impl<const SSL: bool> WebsocketBehavior<SSL> {
             send_pings_automatically: settings.send_pings_automatically.unwrap_or_default(),
             max_lifetime: settings.max_lifetime.unwrap_or_default(),
             upgrade: Some(Box::new(
-                move |mut res: HttpResponseStruct<SSL>,
+                move |res: HttpResponseStruct<SSL>,
                       mut req: SyncHttpRequest,
                       ctx: UpgradeContext| {
                     let is_aborted = Arc::new(AtomicBool::new(false));
                     let is_aborted_to_move = is_aborted.clone();
-                    res.on_aborted(move || {
-                        is_aborted_to_move.store(true, Ordering::Relaxed);
+                    let res_token = LoopHandleStore::insert(res);
+                    let ctx_token = LoopHandleStore::insert(ctx);
+                    LoopHandleStore::with_mut(res_token, |res| {
+                        res.on_aborted(move || {
+                            is_aborted_to_move.store(true, Ordering::Relaxed);
+                            LoopHandleStore::remove(res_token);
+                            LoopHandleStore::remove(ctx_token);
+                        });
                     });
 
                     let req = HttpRequest::from(&mut req);
                     let res = HttpConnection::<SSL>::new(
-                        res,
-                        uws_loop,
-                        is_aborted.clone(),
+                        res_token,
+                        loop_bridge_upgrade.clone(),
+                        is_aborted,
                         global_data_storage.clone(),
                         None,
                         Some(ws_per_socket_data_storage.clone()),
-                        Some(ctx),
+                        Some(ctx_token),
                     );
                     upgrade_hook(req, res);
                 },
             )),
-            open: Some(Box::new(move |ws_connection| {
+            open: Some(Box::new(move |mut ws_connection| {
                 let handler = handler.clone();
+                let loop_bridge = loop_bridge_open.clone();
+                let ws_token = LoopHandleStore::insert(ws_connection.clone());
                 let user_data = ws_connection
-                    .get_user_data::<WsPerSocketUserData>()
+                    .get_user_data_mut::<WsPerSocketUserData>()
                     .expect("[async_uws]: There is no receiver / sender pair in ws user data");
 
+                user_data.set_ws_token(ws_token);
                 let stream = user_data.stream.take().unwrap();
                 let is_open = user_data.is_open.clone();
                 let data_storage = user_data.shared_data_storage.clone();
@@ -126,8 +151,8 @@ impl<const SSL: bool> WebsocketBehavior<SSL> {
                 let pending_chunks = user_data.pending_chunks.clone();
                 tokio::spawn(async move {
                     let ws = Websocket::new(
-                        ws_connection,
-                        uws_loop,
+                        ws_token,
+                        loop_bridge,
                         stream,
                         is_open,
                         data_storage,
@@ -167,6 +192,9 @@ fn close<const SSL: bool>(native_ws: WebSocketStruct<SSL>, code: i32, reason: Op
         .get_user_data::<WsPerSocketUserData>()
         .expect("[async_uws]: There is no receiver / sender pair in ws user data");
 
+    if let Some(ws_token) = user_data.ws_token::<SSL>() {
+        LoopHandleStore::remove(ws_token);
+    }
     user_data
         .sink
         .send(WsMessage::Close(code, reason.map(String::from)))
@@ -200,36 +228,43 @@ fn pong<const SSL: bool>(native_ws: WebSocketStruct<SSL>, message: Option<&[u8]>
 }
 
 fn drain<const SSL: bool>(native_ws: WebSocketStruct<SSL>) {
-    let websocket = native_ws.clone();
     let user_data = native_ws
         .get_user_data::<WsPerSocketUserData>()
         .expect("[async_uws]: There is no receiver / sender pair in ws user data");
 
+    let Some(ws_token) = user_data.ws_token::<SSL>() else {
+        return;
+    };
     let pending_chunks_to_move = user_data.pending_chunks.clone();
-    let pending_chunks = user_data.pending_chunks.lock().unwrap();
-    let uws_loop = pending_chunks.uws_loop;
-    let mut chunks = pending_chunks.chunks.clone();
+    let (loop_bridge, mut chunks) = {
+        let pending_chunks = user_data.pending_chunks.lock().unwrap();
+        (
+            pending_chunks.loop_bridge.clone(),
+            pending_chunks.chunks.clone(),
+        )
+    };
     let is_open = user_data.is_open.clone();
 
-    let is_open = is_open.load(Ordering::Relaxed);
-    let callback = move || {
-        if !is_open {
+    let _ = loop_bridge.defer(move || {
+        if !is_open.load(Ordering::Relaxed) {
             return;
         }
 
-        while let Some((chunk, opcode, compress, is_last)) = chunks.pop_front() {
-            let buffered = websocket.get_buffered_amount();
-            if buffered > 0 {
-                break;
+        LoopHandleStore::with(ws_token, |websocket| {
+            while let Some((chunk, opcode, compress, is_last)) = chunks.pop_front() {
+                let buffered = websocket.get_buffered_amount();
+                if buffered > 0 {
+                    break;
+                }
+                let status =
+                    websocket.send_with_options(&chunk, opcode.clone(), compress, is_last);
+                if status == NativeSendStatus::Backpressure {
+                    pending_chunks_to_move.lock().unwrap().chunks = chunks;
+                    break;
+                }
             }
-            let status = websocket.send_with_options(&chunk, opcode.clone(), compress, is_last);
-            if status == NativeSendStatus::Backpressure {
-                pending_chunks_to_move.lock().unwrap().chunks = chunks;
-                break;
-            }
-        }
-    };
-    loop_defer(uws_loop, callback);
+        });
+    });
 }
 
 fn subscription<const SSL: bool>(

@@ -1,34 +1,28 @@
 use log::error;
 use std::collections::VecDeque;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use uwebsockets_rs::uws_loop::{loop_defer, UwsLoop};
 use uwebsockets_rs::websocket::{Opcode, SendStatus as NativeSendStatus, WebSocketStruct};
 
 use crate::data_storage::SharedDataStorage;
+use crate::loop_bridge::{EventLoopBridge, LoopHandleStore, LoopToken};
 use crate::ws_message::{PendingChunks, WsMessage};
 
 pub struct Websocket<const SSL: bool> {
     pub stream: UnboundedReceiver<WsMessage>,
-    native: WebSocketStruct<SSL>,
-    uws_loop: UwsLoop,
+    ws_token: LoopToken<WebSocketStruct<SSL>>,
+    loop_bridge: EventLoopBridge,
     is_open: Arc<AtomicBool>,
     global_data_storage: SharedDataStorage,
     per_connection_data_storage: SharedDataStorage,
     pending_chunks: Arc<Mutex<PendingChunks>>,
 }
 
-unsafe impl<const SSL: bool> Send for Websocket<SSL> {}
-unsafe impl<const SSL: bool> Sync for Websocket<SSL> {}
-
 impl<const SSL: bool> Websocket<SSL> {
-    pub fn new(
-        native: WebSocketStruct<SSL>,
-        uws_loop: UwsLoop,
+    pub(crate) fn new(
+        ws_token: LoopToken<WebSocketStruct<SSL>>,
+        loop_bridge: EventLoopBridge,
         from_native_stream: UnboundedReceiver<WsMessage>,
         is_open: Arc<AtomicBool>,
         global_data_storage: SharedDataStorage,
@@ -37,8 +31,8 @@ impl<const SSL: bool> Websocket<SSL> {
     ) -> Self {
         Websocket {
             stream: from_native_stream,
-            native,
-            uws_loop,
+            ws_token,
+            loop_bridge,
             is_open,
             global_data_storage,
             per_connection_data_storage,
@@ -57,20 +51,19 @@ impl<const SSL: bool> Websocket<SSL> {
     ) {
         let (to_client_sink, mut to_client_stream) = unbounded_channel::<(WsMessage, bool, bool)>();
 
-        let uws_loop = self.uws_loop;
-
+        let ws_token = self.ws_token;
+        let loop_bridge = self.loop_bridge;
+        let is_open = self.is_open;
         let pending_chunks = self.pending_chunks;
         tokio::spawn(async move {
             while let Some((message, compress, fin)) = to_client_stream.recv().await {
-                let websocket = self.native.clone();
-
                 let status = send_to_socket(
                     message.clone(),
                     compress,
                     fin,
-                    websocket,
-                    uws_loop,
-                    self.is_open.clone(),
+                    ws_token,
+                    loop_bridge.clone(),
+                    is_open.clone(),
                     pending_chunks.clone(),
                 )
                 .await;
@@ -116,8 +109,8 @@ impl<const SSL: bool> Websocket<SSL> {
             message,
             false,
             true,
-            self.native.clone(),
-            self.uws_loop,
+            self.ws_token,
+            self.loop_bridge.clone(),
             self.is_open.clone(),
             self.pending_chunks.clone(),
         )
@@ -138,55 +131,12 @@ impl<const SSL: bool> Websocket<SSL> {
             message,
             compress,
             fin,
-            self.native.clone(),
-            self.uws_loop,
+            self.ws_token,
+            self.loop_bridge.clone(),
             self.is_open.clone(),
             self.pending_chunks.clone(),
         )
         .await
-    }
-}
-
-#[derive(Default)]
-struct WebsocketSendFutureState {
-    waker: Option<Waker>,
-    send_status: Option<SendStatus>,
-}
-pub struct WebsocketSendFuture {
-    state: Arc<Mutex<WebsocketSendFutureState>>,
-}
-
-impl WebsocketSendFuture {
-    pub fn new(callback: Box<dyn FnOnce() -> SendStatus + Send>, uws_loop: UwsLoop) -> Self {
-        let state: Arc<Mutex<WebsocketSendFutureState>> = Default::default();
-        let state_to_move = state.clone();
-        let closure = move || {
-            let send_status = callback();
-            let mut state = state_to_move.lock().unwrap();
-            state.send_status = Some(send_status);
-            if let Some(waker) = state.waker.take() {
-                waker.wake()
-            }
-        };
-
-        tokio::spawn(async move {
-            loop_defer(uws_loop, closure);
-        });
-
-        WebsocketSendFuture { state }
-    }
-}
-
-impl Future for WebsocketSendFuture {
-    type Output = SendStatus;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.state.lock().unwrap();
-        if let Some(status) = state.send_status.take() {
-            return Poll::Ready(status);
-        }
-        state.waker = Some(cx.waker().clone());
-        Poll::Pending
     }
 }
 
@@ -212,79 +162,107 @@ async fn send_to_socket<const SSL: bool>(
     message: WsMessage,
     compress: bool,
     fin: bool,
-    websocket: WebSocketStruct<SSL>,
-    uws_loop: UwsLoop,
+    ws_token: LoopToken<WebSocketStruct<SSL>>,
+    loop_bridge: EventLoopBridge,
     is_open: Arc<AtomicBool>,
     pending_chunks: Arc<Mutex<PendingChunks>>,
 ) -> Result<SendStatus, String> {
-    let send_status = match message {
+    let result = match message {
         WsMessage::Message(msg, opcode) => {
-            let callback = move || {
-                if !is_open.load(Ordering::Relaxed) {
-                    return SendStatus::WsDisconnected;
-                }
-                websocket
-                    .send_with_options(&msg, opcode, compress, fin)
-                    .into()
-            };
-            WebsocketSendFuture::new(Box::new(callback), uws_loop).await
+            loop_bridge
+                .call(move || {
+                    if !is_open.load(Ordering::Relaxed) {
+                        return SendStatus::WsDisconnected;
+                    }
+                    LoopHandleStore::with(ws_token, |websocket| {
+                        websocket
+                            .send_with_options(&msg, opcode, compress, fin)
+                            .into()
+                    })
+                    .unwrap_or(SendStatus::WsDisconnected)
+                })
+                .await
         }
         WsMessage::Fragmented(msg, opcode, chunk_size) => {
             let mut chunks = split_into_chunks(msg, chunk_size, opcode.clone(), compress);
-            let callback = move || {
-                if !is_open.load(Ordering::Relaxed) {
-                    return SendStatus::WsDisconnected;
-                }
-
-                while let Some((chunk, opcode, compress, is_last)) = chunks.pop_front() {
-                    let status =
-                        websocket.send_with_options(&chunk, opcode.clone(), compress, is_last);
-                    if status == NativeSendStatus::Backpressure {
-                        let mut pending_chunks = pending_chunks.lock().unwrap();
-                        *pending_chunks = PendingChunks { chunks, uws_loop };
-                        break;
+            let loop_bridge_for_chunks = loop_bridge.clone();
+            loop_bridge
+                .call(move || {
+                    if !is_open.load(Ordering::Relaxed) {
+                        return SendStatus::WsDisconnected;
                     }
-                }
 
-                SendStatus::Success
-            };
-            WebsocketSendFuture::new(Box::new(callback), uws_loop).await
+                    LoopHandleStore::with(ws_token, |websocket| {
+                        while let Some((chunk, opcode, compress, is_last)) = chunks.pop_front() {
+                            let status = websocket.send_with_options(
+                                &chunk,
+                                opcode.clone(),
+                                compress,
+                                is_last,
+                            );
+                            if status == NativeSendStatus::Backpressure {
+                                let mut pending_chunks = pending_chunks.lock().unwrap();
+                                *pending_chunks = PendingChunks {
+                                    chunks,
+                                    loop_bridge: loop_bridge_for_chunks,
+                                };
+                                break;
+                            }
+                        }
+
+                        SendStatus::Success
+                    })
+                    .unwrap_or(SendStatus::WsDisconnected)
+                })
+                .await
         }
 
         WsMessage::Ping(msg) => {
-            let callback = move || {
-                if !is_open.load(Ordering::Relaxed) {
-                    return SendStatus::WsDisconnected;
-                }
-                websocket
-                    .send_with_options(&msg.unwrap_or_default(), Opcode::Ping, false, true)
-                    .into()
-            };
-            WebsocketSendFuture::new(Box::new(callback), uws_loop).await
+            loop_bridge
+                .call(move || {
+                    if !is_open.load(Ordering::Relaxed) {
+                        return SendStatus::WsDisconnected;
+                    }
+                    LoopHandleStore::with(ws_token, |websocket| {
+                        websocket
+                            .send_with_options(&msg.unwrap_or_default(), Opcode::Ping, false, true)
+                            .into()
+                    })
+                    .unwrap_or(SendStatus::WsDisconnected)
+                })
+                .await
         }
         WsMessage::Pong(msg) => {
-            let callback = move || {
-                if !is_open.load(Ordering::Relaxed) {
-                    return SendStatus::WsDisconnected;
-                }
-                websocket
-                    .send_with_options(&msg.unwrap_or_default(), Opcode::Pong, false, true)
-                    .into()
-            };
-            WebsocketSendFuture::new(Box::new(callback), uws_loop).await
+            loop_bridge
+                .call(move || {
+                    if !is_open.load(Ordering::Relaxed) {
+                        return SendStatus::WsDisconnected;
+                    }
+                    LoopHandleStore::with(ws_token, |websocket| {
+                        websocket
+                            .send_with_options(&msg.unwrap_or_default(), Opcode::Pong, false, true)
+                            .into()
+                    })
+                    .unwrap_or(SendStatus::WsDisconnected)
+                })
+                .await
         }
         WsMessage::Close(code, reason) => {
-            let callback = move || {
-                if !is_open.load(Ordering::Relaxed) {
-                    return SendStatus::WsDisconnected;
-                }
-                websocket.end(code, reason.as_deref());
-                SendStatus::Success
-            };
-            WebsocketSendFuture::new(Box::new(callback), uws_loop).await
+            loop_bridge
+                .call(move || {
+                    if !is_open.load(Ordering::Relaxed) {
+                        return SendStatus::WsDisconnected;
+                    }
+                    LoopHandleStore::with(ws_token, |websocket| {
+                        websocket.end(code, reason.as_deref());
+                        SendStatus::Success
+                    })
+                    .unwrap_or(SendStatus::WsDisconnected)
+                })
+                .await
         }
     };
-    Ok(send_status)
+    result.map_err(|err| err.to_string())
 }
 
 fn split_into_chunks(

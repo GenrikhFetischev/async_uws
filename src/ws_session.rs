@@ -721,7 +721,7 @@ impl<const SSL: bool, E: LoopExecutor> WsSender<SSL, E> {
         }
 
         if let WsMessage::Close(code, reason) = message {
-            return self.close(code, reason).await;
+            return self.close(code, reason.as_deref()).await;
         }
 
         let (mut frames, total_bytes) = build_outbound_frames(message, compress, fin)?;
@@ -763,11 +763,12 @@ impl<const SSL: bool, E: LoopExecutor> WsSender<SSL, E> {
     }
 
     /// Initiates a clean WebSocket close handshake with `code` and optional `reason`.
-    pub async fn close(&self, code: i32, reason: Option<String>) -> Result<(), WsError> {
+    pub async fn close(&self, code: i32, reason: Option<&str>) -> Result<(), WsError> {
         if !self.is_open() {
             return Err(WsError::Closed);
         }
 
+        let reason = reason.map(str::to_owned);
         let ops = Arc::clone(&self.ops);
         self.loop_bridge
             .call(move || ops.close_socket(code, reason))
@@ -814,61 +815,62 @@ impl<const SSL: bool, E: LoopExecutor> fmt::Debug for WebSocketSession<SSL, E> {
     }
 }
 
+pub(crate) struct SessionInit {
+    inbound_rx: mpsc::Receiver<WsMessage>,
+    is_open: Arc<AtomicBool>,
+    drain_notify: Arc<Notify>,
+    max_backpressure: usize,
+    global_data_storage: SharedDataStorage,
+    per_connection_data_storage: SharedDataStorage,
+}
+
 impl<const SSL: bool> WebSocketSession<SSL, UwsLoopAdapter> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_native(
         ws_token: LoopToken<WebSocketStruct<SSL, WsLoopState<SSL>>>,
         loop_bridge: EventLoopBridge<UwsLoopAdapter>,
-        inbound_rx: mpsc::Receiver<WsMessage>,
-        is_open: Arc<AtomicBool>,
-        drain_notify: Arc<Notify>,
-        max_backpressure: usize,
-        global_data_storage: SharedDataStorage,
-        per_connection_data_storage: SharedDataStorage,
+        init: SessionInit,
     ) -> Self {
         let ops: Arc<dyn WsSessionOps> = Arc::new(NativeWsSessionOps {
             ws_token,
-            is_open: Arc::clone(&is_open),
+            is_open: Arc::clone(&init.is_open),
         });
         Self {
             sender: WsSender {
                 loop_bridge,
-                is_open,
-                drain_notify,
-                max_backpressure,
+                is_open: init.is_open,
+                drain_notify: init.drain_notify,
+                max_backpressure: init.max_backpressure,
                 ops,
             },
-            receiver: WsReceiver { inbound_rx },
-            global_data_storage,
-            per_connection_data_storage,
+            receiver: WsReceiver {
+                inbound_rx: init.inbound_rx,
+            },
+            global_data_storage: init.global_data_storage,
+            per_connection_data_storage: init.per_connection_data_storage,
         }
     }
 }
 
 impl<const SSL: bool, E: LoopExecutor> WebSocketSession<SSL, E> {
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_ops(
         loop_bridge: EventLoopBridge<E>,
-        inbound_rx: mpsc::Receiver<WsMessage>,
-        is_open: Arc<AtomicBool>,
-        drain_notify: Arc<Notify>,
-        max_backpressure: usize,
-        global_data_storage: SharedDataStorage,
-        per_connection_data_storage: SharedDataStorage,
+        init: SessionInit,
         ops: Arc<dyn WsSessionOps>,
     ) -> Self {
         Self {
             sender: WsSender {
                 loop_bridge,
-                is_open,
-                drain_notify,
-                max_backpressure,
+                is_open: init.is_open,
+                drain_notify: init.drain_notify,
+                max_backpressure: init.max_backpressure,
                 ops,
             },
-            receiver: WsReceiver { inbound_rx },
-            global_data_storage,
-            per_connection_data_storage,
+            receiver: WsReceiver {
+                inbound_rx: init.inbound_rx,
+            },
+            global_data_storage: init.global_data_storage,
+            per_connection_data_storage: init.per_connection_data_storage,
         }
     }
 
@@ -894,7 +896,7 @@ impl<const SSL: bool, E: LoopExecutor> WebSocketSession<SSL, E> {
     }
 
     /// Initiates a clean WebSocket close handshake with `code` and optional `reason`.
-    pub async fn close(&self, code: i32, reason: Option<String>) -> Result<(), WsError> {
+    pub async fn close(&self, code: i32, reason: Option<&str>) -> Result<(), WsError> {
         self.sender.close(code, reason).await
     }
 
@@ -974,26 +976,18 @@ where
                 let state = ws.user_data_mut()?;
                 state.ws_token = Some(ws_token);
                 let inbound_rx = state.inbound_rx.take()?;
-                Some((
+                Some(SessionInit {
                     inbound_rx,
-                    Arc::clone(&state.is_open),
-                    Arc::clone(&state.drain_notify),
-                    state.outbound.borrow().max_backpressure(),
-                    Arc::clone(&state.shared_data_storage),
-                    Arc::clone(&state.custom_user_data),
-                ))
+                    is_open: Arc::clone(&state.is_open),
+                    drain_notify: Arc::clone(&state.drain_notify),
+                    max_backpressure: state.outbound.borrow().max_backpressure(),
+                    global_data_storage: Arc::clone(&state.shared_data_storage),
+                    per_connection_data_storage: Arc::clone(&state.custom_user_data),
+                })
             })
             .flatten();
 
-            let Some((
-                inbound_rx,
-                is_open,
-                drain_notify,
-                max_backpressure,
-                shared_data_storage,
-                custom_user_data,
-            )) = session_init
-            else {
+            let Some(session_init) = session_init else {
                 log::error!(
                     "[async_uws] Missing WsLoopState on WebSocket open; closing session"
                 );
@@ -1003,16 +997,7 @@ where
                 return;
             };
 
-            let session = WebSocketSession::from_native(
-                ws_token,
-                loop_bridge,
-                inbound_rx,
-                is_open,
-                drain_notify,
-                max_backpressure,
-                shared_data_storage,
-                custom_user_data,
-            );
+            let session = WebSocketSession::from_native(ws_token, loop_bridge, session_init);
 
             tokio::spawn(async move {
                 handler(session).await;
@@ -1027,50 +1012,37 @@ where
     }
 }
 
+fn dispatch_native_inbound<const SSL: bool>(
+    ws: &mut WebSocketStruct<SSL, WsLoopState<SSL>>,
+    msg: WsMessage,
+) {
+    let Some(inbound_tx) = ws.user_data().map(|s| s.inbound_tx.clone()) else {
+        return;
+    };
+    let mut transport = NativeSocketTransport(ws);
+    dispatch_inbound_message(&inbound_tx, &mut transport, msg);
+}
+
 fn on_message<const SSL: bool>(
     mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
     message: &[u8],
     opcode: Opcode,
 ) {
-    let Some(inbound_tx) = ws.user_data().map(|s| s.inbound_tx.clone()) else {
-        return;
-    };
-    let mut transport = NativeSocketTransport(&mut ws);
-    dispatch_inbound_message(
-        &inbound_tx,
-        &mut transport,
-        WsMessage::Message(message.to_vec(), opcode),
-    );
+    dispatch_native_inbound(&mut ws, WsMessage::Message(message.to_vec(), opcode));
 }
 
 fn on_ping<const SSL: bool>(
     mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
     message: Option<&[u8]>,
 ) {
-    let Some(inbound_tx) = ws.user_data().map(|s| s.inbound_tx.clone()) else {
-        return;
-    };
-    let mut transport = NativeSocketTransport(&mut ws);
-    dispatch_inbound_message(
-        &inbound_tx,
-        &mut transport,
-        WsMessage::Ping(message.map(Vec::from)),
-    );
+    dispatch_native_inbound(&mut ws, WsMessage::Ping(message.map(Vec::from)));
 }
 
 fn on_pong<const SSL: bool>(
     mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
     message: Option<&[u8]>,
 ) {
-    let Some(inbound_tx) = ws.user_data().map(|s| s.inbound_tx.clone()) else {
-        return;
-    };
-    let mut transport = NativeSocketTransport(&mut ws);
-    dispatch_inbound_message(
-        &inbound_tx,
-        &mut transport,
-        WsMessage::Pong(message.map(Vec::from)),
-    );
+    dispatch_native_inbound(&mut ws, WsMessage::Pong(message.map(Vec::from)));
 }
 
 fn on_drain<const SSL: bool>(mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>) {
@@ -1756,12 +1728,14 @@ mod tests {
 
         let session = WebSocketSession::with_ops(
             EventLoopBridge::from_arc(executor),
-            inbound_rx,
-            Arc::clone(&is_open),
-            drain_notify,
-            max_backpressure,
-            global.into(),
-            conn.into(),
+            SessionInit {
+                inbound_rx,
+                is_open: Arc::clone(&is_open),
+                drain_notify,
+                max_backpressure,
+                global_data_storage: global.into(),
+                per_connection_data_storage: conn.into(),
+            },
             ops,
         );
 
@@ -1826,10 +1800,7 @@ mod tests {
         );
 
         // Close via WsSender.
-        sender
-            .close(1000, Some("normal".to_string()))
-            .await
-            .unwrap();
+        sender.close(1000, Some("normal")).await.unwrap();
         assert!(!sender.is_open());
         assert_eq!(sender_clone.send("after-close".into()).await, Err(WsError::Closed));
 

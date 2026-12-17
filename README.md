@@ -9,59 +9,28 @@ top of `uWebSockets`with the same API as in original package.
 
 ## Usage
 
-To integrate `uWebSockets` into your Rust application, you must ensure that several native libraries are correctly
-linked to your binary. These libraries are `libz`, `libuv`, `libssl`, `libcrypto`, and the appropriate C++ standard
-library for your system.
-Configuration for build.rs
+Add `async_uws` to your `Cargo.toml`:
 
-Your `build.rs` script should link these libraries like so:
-
-```rs
-println!("cargo:rustc-link-lib=z");
-println!("cargo:rustc-link-lib=uv");
-println!("cargo:rustc-link-lib=ssl");
-println!("cargo:rustc-link-lib=crypto");
-
-// Conditional linking for C++ standard library based on the target OS
-#[cfg(target_os = "macos")]
-println!("cargo:rustc-link-lib=c++"); // Use libc++ for macOS
-#[cfg(not(target_os = "macos"))]
-println!("cargo:rustc-link-lib=stdc++"); // Use libstdc++ for other systems
+```toml
+[dependencies]
+async_uws = "0.0.29"
 ```
 
-## Setting Up Your Environment
+Native library compilation and linking (`libuv`, `openssl`, `zlib`, and the C++ standard library) are handled automatically by [`libuwebsockets-sys`](https://github.com/GenrikhFetischev/libuwebsockets-sys) — no custom `build.rs` is required in downstream crates.
 
-### macOS Users
+## System Prerequisites
 
-On macOS, you might need to specify the include path and library path for the linker to find `libuv` and `libc++`. You
-can do this by setting environment variables in your shell:
-
-```sh
-export LIBRARY_PATH="/opt/homebrew/lib:$LIBRARY_PATH"
-export C_INCLUDE_PATH="/opt/homebrew/include:$C_INCLUDE_PATH"
-export CPLUS_INCLUDE_PATH="/opt/homebrew/include:$CPLUS_INCLUDE_PATH"
-```
-
-Replace `/opt/homebrew/lib` and `/opt/homebrew/include` with the actual paths if `libuv` is installed in a different
-location on your system.
-
-### Linux Users
-
-On Linux, ensure that `libuv`, `libssl`, and `libcrypto` are installed via your distribution's package manager and that
-the `libstdc++` library is available on your system.
+See the [`libuwebsockets-sys` README](https://github.com/GenrikhFetischev/libuwebsockets-sys#readme) for required system libraries (`libuv`, `openssl`, `zlib`, `pkg-config`, `libclang`), platform-specific installation steps, and build configuration options.
 
 ### Windows Users
 
-Unfortunately this library doesn't currently support Windows, but please don't hesitate sending a PR for Windows support
-at [libuwebsockets-sys crate build script](https://github.com/GenrikhFetischev/libuwebsockets-sys/blob/main/build.rs#L13)
+Unfortunately this library doesn't currently support Windows, but please don't hesitate sending a PR for Windows support at [`libuwebsockets-sys`](https://github.com/GenrikhFetischev/libuwebsockets-sys).
 
 ## Troubleshooting
 
-If you encounter errors during compilation, such as missing header files (e.g., uv.h not found) or linking issues (e.g.,
-library not found for -luv), here are some steps you can follow:
+If you encounter errors during compilation or linking:
 
-- Verify that all required libraries are installed and accessible in your system's library and include paths.
-- Make sure that environment variables are set correctly before running `cargo build`.
+- Verify that all system prerequisites listed in the [`libuwebsockets-sys` README](https://github.com/GenrikhFetischev/libuwebsockets-sys#readme) are installed.
 - Use `cargo clean` to remove any stale build outputs and then `cargo build` to recompile the project.
 - For verbose output that can help with diagnosing build issues, run `cargo build -vv`.
 

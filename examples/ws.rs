@@ -179,6 +179,12 @@ async fn handler_ws(mut ws: Websocket<false>) {
                 println!("Got close: {code}, {reason:#?}");
                 break;
             }
+            WsMessage::Fragmented(bin, opcode, remaining) => {
+                println!(
+                    "Got fragmented message ({opcode:?}, {} bytes, {remaining} remaining)",
+                    bin.len()
+                );
+            }
         }
         ws.send(WsMessage::Message(
             Vec::from("response to your message".as_bytes()),

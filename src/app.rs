@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::oneshot::Receiver;
@@ -10,14 +9,13 @@ use uwebsockets_rs::listen_socket::ListenSocket;
 use uwebsockets_rs::us_socket_context_options::UsSocketContextOptions;
 use uwebsockets_rs::uws_loop::get_loop;
 
-use crate::body_reader::BodyReader;
 use crate::data_storage::{DataStorage, SharedDataStorage};
-use crate::http_connection::HttpConnection;
+use crate::http_exchange::{HttpExchange, DEFAULT_MAX_BODY_SIZE};
 use crate::http_request::HttpRequest;
 use crate::loop_bridge::{EventLoopBridge, LoopHandleStore};
-use crate::send_ptr::SendPtr;
 use crate::websocket::Websocket;
 use crate::ws_behavior::{WebsocketBehavior, WsPerSocketUserDataStorage, WsRouteSettings};
+use crate::ws_upgrade::WsUpgrade;
 
 pub type App = AppStruct<false>;
 pub type AppSSL = AppStruct<true>;
@@ -29,6 +27,7 @@ pub struct AppStruct<const SSL: bool> {
     native_app: Application<SSL>,
     ws_per_connection_user_data_storage: WsPerSocketUserDataStorage,
     shutdown_stream: Option<Receiver<()>>,
+    max_body_size: usize,
 }
 
 impl<const SSL: bool> AppStruct<SSL> {
@@ -46,7 +45,17 @@ impl<const SSL: bool> AppStruct<SSL> {
             native_app,
             ws_per_connection_user_data_storage: Default::default(),
             shutdown_stream,
+            max_body_size: DEFAULT_MAX_BODY_SIZE,
         }
+    }
+
+    /// Configures the maximum request body size (in bytes) accepted by
+    /// [`BodyStream`](crate::http_exchange::BodyStream) for subsequent routes.
+    ///
+    /// Defaults to [`DEFAULT_MAX_BODY_SIZE`] (10 MiB).
+    pub fn max_body_size(&mut self, bytes: usize) -> &mut Self {
+        self.max_body_size = bytes;
+        self
     }
 
     pub fn data<T>(&mut self, data: T) -> &mut Self
@@ -81,7 +90,7 @@ impl<const SSL: bool> AppStruct<SSL> {
     where
         T: (Fn(Websocket<SSL>) -> W) + 'static + Send + Sync + Clone,
         W: Future<Output = ()> + 'static + Send,
-        U: Fn(HttpRequest, HttpConnection<SSL>) + 'static + Send + Sync + Clone,
+        U: Fn(WsUpgrade<SSL>) + 'static + Send + Sync + Clone,
     {
         let ws_behavior = WebsocketBehavior::new(
             route_settings,
@@ -97,13 +106,14 @@ impl<const SSL: bool> AppStruct<SSL> {
 
     pub fn get<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
     where
-        T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
+        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
         let internal_handler = wrap_http_handler(
             handler,
             self.loop_bridge.clone(),
             self.get_shared_data_storage(),
+            self.max_body_size,
         );
         self.native_app.get(pattern, internal_handler);
         self
@@ -111,13 +121,14 @@ impl<const SSL: bool> AppStruct<SSL> {
 
     pub fn post<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
     where
-        T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
+        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
         let internal_handler = wrap_http_handler(
             handler,
             self.loop_bridge.clone(),
             self.get_shared_data_storage(),
+            self.max_body_size,
         );
         self.native_app.post(pattern, internal_handler);
         self
@@ -125,13 +136,14 @@ impl<const SSL: bool> AppStruct<SSL> {
 
     pub fn patch<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
     where
-        T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
+        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
         let internal_handler = wrap_http_handler(
             handler,
             self.loop_bridge.clone(),
             self.get_shared_data_storage(),
+            self.max_body_size,
         );
         self.native_app.patch(pattern, internal_handler);
         self
@@ -139,13 +151,14 @@ impl<const SSL: bool> AppStruct<SSL> {
 
     pub fn delete<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
     where
-        T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
+        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
         let internal_handler = wrap_http_handler(
             handler,
             self.loop_bridge.clone(),
             self.get_shared_data_storage(),
+            self.max_body_size,
         );
         self.native_app.delete(pattern, internal_handler);
         self
@@ -153,13 +166,14 @@ impl<const SSL: bool> AppStruct<SSL> {
 
     pub fn options<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
     where
-        T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
+        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
         let internal_handler = wrap_http_handler(
             handler,
             self.loop_bridge.clone(),
             self.get_shared_data_storage(),
+            self.max_body_size,
         );
         self.native_app.options(pattern, internal_handler);
         self
@@ -167,13 +181,14 @@ impl<const SSL: bool> AppStruct<SSL> {
 
     pub fn put<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
     where
-        T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
+        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
         let internal_handler = wrap_http_handler(
             handler,
             self.loop_bridge.clone(),
             self.get_shared_data_storage(),
+            self.max_body_size,
         );
         self.native_app.put(pattern, internal_handler);
         self
@@ -181,13 +196,14 @@ impl<const SSL: bool> AppStruct<SSL> {
 
     pub fn trace<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
     where
-        T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
+        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
         let internal_handler = wrap_http_handler(
             handler,
             self.loop_bridge.clone(),
             self.get_shared_data_storage(),
+            self.max_body_size,
         );
         self.native_app.trace(pattern, internal_handler);
         self
@@ -195,13 +211,14 @@ impl<const SSL: bool> AppStruct<SSL> {
 
     pub fn connect<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
     where
-        T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
+        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
         let internal_handler = wrap_http_handler(
             handler,
             self.loop_bridge.clone(),
             self.get_shared_data_storage(),
+            self.max_body_size,
         );
         self.native_app.connect(pattern, internal_handler);
         self
@@ -209,13 +226,14 @@ impl<const SSL: bool> AppStruct<SSL> {
 
     pub fn any<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
     where
-        T: (Fn(HttpConnection<SSL>, HttpRequest) -> W) + 'static + Send + Sync,
+        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
         W: Future<Output = ()> + 'static + Send,
     {
         let internal_handler = wrap_http_handler(
             handler,
             self.loop_bridge.clone(),
             self.get_shared_data_storage(),
+            self.max_body_size,
         );
         self.native_app.any(pattern, internal_handler);
         self
@@ -249,53 +267,30 @@ pub(crate) fn wrap_http_handler<T, R, const SSL: bool>(
     handler: T,
     loop_bridge: EventLoopBridge,
     data_storage: SharedDataStorage,
+    max_body_size: usize,
 ) -> Box<dyn Fn(HttpResponseStruct<SSL>, SyncHttpRequest)>
 where
-    T: (Fn(HttpConnection<SSL>, HttpRequest) -> R) + 'static + Send + Sync,
+    T: (Fn(HttpExchange<SSL>) -> R) + 'static + Send + Sync,
     R: Future<Output = ()> + 'static + Send,
 {
-    let handler = Box::new(handler);
-    let handler_wrapper = SendPtr {
-        ptr: Box::into_raw(handler),
-    };
+    let handler = Arc::new(handler);
 
-    let handler = move |mut res: HttpResponseStruct<SSL>, mut req: SyncHttpRequest| {
+    let handler = move |res: HttpResponseStruct<SSL>, mut req: SyncHttpRequest| {
         let data_storage = data_storage.clone();
         let loop_bridge = loop_bridge.clone();
+        let handler = Arc::clone(&handler);
 
         let async_http_request = HttpRequest::from(&mut req);
-        let does_have_body = async_http_request.get_header("content-length").is_some();
-
-        let body_reader = if does_have_body {
-            Some(BodyReader::new(&mut res))
-        } else {
-            None
-        };
-
-        let is_aborted = Arc::new(AtomicBool::new(false));
-        let is_aborted_to_move = is_aborted.clone();
-        let res_token = LoopHandleStore::insert(res);
-        LoopHandleStore::with_mut(res_token, |res| {
-            res.on_aborted(move || {
-                is_aborted_to_move.store(true, Ordering::Relaxed);
-                LoopHandleStore::remove(res_token);
-            });
-        });
+        let exchange = HttpExchange::from_native(
+            res,
+            async_http_request,
+            data_storage,
+            loop_bridge,
+            max_body_size,
+        );
 
         tokio::spawn(async move {
-            let res = HttpConnection::new(
-                res_token,
-                loop_bridge,
-                is_aborted,
-                data_storage,
-                body_reader,
-                None,
-                None,
-            );
-            #[allow(clippy::redundant_locals)]
-            let handler_wrapper = handler_wrapper;
-            let handler = unsafe { handler_wrapper.ptr.as_ref().unwrap() };
-            handler(res, async_http_request).await;
+            handler(exchange).await;
         });
     };
     Box::new(handler)

@@ -4,9 +4,8 @@ use tokio::sync::{broadcast, oneshot};
 use tokio::time::sleep;
 
 use async_uws::app::App;
-use async_uws::http_request::HttpRequest;
-use async_uws::http_connection::HttpConnection;
 use async_uws::uwebsockets_rs::UsSocketContextOptions;
+use async_uws::HttpExchange;
 
 #[derive(Clone)]
 struct SharedData {
@@ -42,19 +41,14 @@ async fn main() {
     app.get("/get", get_handler)
         .post("/post", post_handler)
         .post("/post/stream", body_stream)
-        .get(
-            "/closure",
-            move |res: HttpConnection<false>, _req: HttpRequest| async {
-                println!("Closure Handler started");
-                sleep(Duration::from_secs(1)).await;
-                println!("Closure Ready to respond");
-                res.end(
-                    Some("Closure it's the response".to_string().into_bytes()),
-                    true,
-                )
+        .get("/closure", move |exchange: HttpExchange<false>| async {
+            println!("Closure Handler started");
+            sleep(Duration::from_secs(1)).await;
+            println!("Closure Ready to respond");
+            let _ = exchange
+                .respond(Some("Closure it's the response".as_bytes().to_vec()), true)
                 .await;
-            },
-        )
+        })
         .listen(
             3001,
             Some(|listen_socket| {
@@ -65,38 +59,44 @@ async fn main() {
     println!("Server exiting");
 }
 
-async fn post_handler(mut res: HttpConnection<false>, _: HttpRequest) {
-    let body = res.get_body().await.unwrap_or("There is no body".into());
-    let body_str = String::from_utf8(body).unwrap();
+async fn post_handler(mut exchange: HttpExchange<false>) {
+    let body = exchange
+        .read_body()
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| b"There is no body".to_vec());
+    let body_str = String::from_utf8_lossy(&body);
     println!("{body_str}");
 
-    res.end(Some("Thanks".into()), true).await;
+    let _ = exchange.respond(Some(b"Thanks".to_vec()), true).await;
 }
 
-async fn body_stream(mut res: HttpConnection<false>, _: HttpRequest) {
-    let mut body_stream = res.get_body_stream().unwrap();
-
-    while let Some((chunk, _)) = body_stream.recv().await {
-        let chunk = match std::str::from_utf8(&chunk) {
-            Ok(s) => s,
-            Err(e) => {
-                let valid_len = e.valid_up_to();
-                std::str::from_utf8(&chunk[..valid_len])
-                    .expect("[uwebsockets_rs] Can't read string from ptr")
+async fn body_stream(mut exchange: HttpExchange<false>) {
+    if let Ok(Some(mut stream)) = exchange.take_body_stream() {
+        while let Some(chunk_result) = stream.next_chunk().await {
+            match chunk_result {
+                Ok(chunk) => {
+                    println!("{}", String::from_utf8_lossy(&chunk));
+                }
+                Err(err) => {
+                    eprintln!("Error reading body chunk: {err}");
+                    break;
+                }
             }
-        };
-
-        println!("{chunk}");
+        }
     }
 
-    res.end(Some("Thanks".into()), true).await;
+    let _ = exchange.respond(Some(b"Thanks".to_vec()), true).await;
 }
 
-async fn get_handler(mut res: HttpConnection<false>, req: HttpRequest) {
-    let data = res.data::<SharedData>().unwrap();
+async fn get_handler(mut exchange: HttpExchange<false>) {
+    let data = exchange.data::<SharedData>().unwrap();
     println!("Shared data: {}", data.data);
-    let path = req.full_url;
-    res.write_header("response-for-origin".to_owned(), path);
-    res.write_status("201".to_string());
-    res.end(Some("it's the response".into()), true).await;
+    let path = exchange.request().full_url.clone();
+    exchange.header("response-for-origin", path);
+    exchange.status("201");
+    let _ = exchange
+        .respond(Some(b"it's the response".to_vec()), true)
+        .await;
 }

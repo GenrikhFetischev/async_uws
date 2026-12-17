@@ -1,18 +1,17 @@
 use std::time::Duration;
 
-use tokio::sync::{broadcast, oneshot};
 use tokio::sync::broadcast::Sender;
+use tokio::sync::{broadcast, oneshot};
 
 use async_uws::app::App;
 use async_uws::data_storage::DataStorage;
-use async_uws::http_request::HttpRequest;
-use async_uws::http_connection::HttpConnection;
 use async_uws::uwebsockets_rs::CompressOptions;
 use async_uws::uwebsockets_rs::Opcode;
 use async_uws::uwebsockets_rs::UsSocketContextOptions;
 use async_uws::websocket::Websocket;
 use async_uws::ws_behavior::WsRouteSettings;
 use async_uws::ws_message::WsMessage;
+use async_uws::WsUpgrade;
 
 #[derive(Clone)]
 struct SharedData {
@@ -81,9 +80,7 @@ async fn main() {
                 println!("{status:#?}");
             }
         },
-        |req, res| {
-            custom_upgrade(req, res);
-        },
+        custom_upgrade,
     )
     .ws(
         "/ws-test",
@@ -91,12 +88,9 @@ async fn main() {
         handler_ws,
         custom_upgrade,
     )
-    .ws(
-        "/split",
-        route_settings,
-        ws_split,
-        HttpConnection::default_upgrade,
-    )
+    .ws("/split", route_settings, ws_split, |upgrade| {
+        let _ = upgrade.default_upgrade();
+    })
     .listen(
         3001,
         Some(|listen_socket| {
@@ -107,33 +101,23 @@ async fn main() {
     println!("Server exiting");
 }
 
-fn custom_upgrade(req: HttpRequest, res: HttpConnection<false>) {
-    let ws_key = req
-        .headers
-        .iter()
-        .find(|(key, _)| key == "sec-websocket-key")
-        .map(|(_, value)| value.to_string())
-        .expect("[async_uws]: There is no sec-websocket-key in req headers");
-    let ws_protocol = req
-        .headers
-        .iter()
-        .find(|(key, _)| key == "sec-websocket-protocol")
-        .map(|(_, value)| value.to_string());
-    let ws_extensions = req
-        .headers
-        .iter()
-        .find(|(key, _)| key == "sec-websocket-extensions")
-        .map(|(_, value)| value.to_string());
+fn custom_upgrade(upgrade: WsUpgrade<false>) {
+    let req = upgrade.request();
+    let Some(ws_key) = req.get_header("sec-websocket-key").map(String::from) else {
+        let _ = upgrade.reject("400 Bad Request", Some(b"Missing Sec-WebSocket-Key".to_vec()));
+        return;
+    };
+    let ws_protocol = req.get_header("sec-websocket-protocol").map(String::from);
+    let ws_extensions = req.get_header("sec-websocket-extensions").map(String::from);
 
-    let full_url = req.full_url;
-    let headers = req.headers;
-
-    let upgrade_req_info = UpgradeReqInfo { full_url, headers };
+    let upgrade_req_info = UpgradeReqInfo {
+        full_url: req.full_url.clone(),
+        headers: req.headers.clone(),
+    };
     let mut connection_data_storage = DataStorage::new();
-
     connection_data_storage.add_data(upgrade_req_info);
 
-    res.upgrade(
+    let _ = upgrade.upgrade(
         ws_key,
         ws_protocol,
         ws_extensions,

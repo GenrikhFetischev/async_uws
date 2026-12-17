@@ -31,7 +31,7 @@ use uwebsockets_rs::uws_loop::UwsLoop;
 
 /// Errors returned when dispatching work to the Event Loop via [`EventLoopBridge`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LoopError {
+pub enum LoopError {
     /// The Event Loop has been closed or shut down before the closure could run.
     Closed,
     /// The deferred closure panicked while executing on the Event Loop.
@@ -50,7 +50,7 @@ impl fmt::Display for LoopError {
 impl std::error::Error for LoopError {}
 
 /// Seam abstracting how closures are scheduled onto the Event Loop.
-pub(crate) trait LoopExecutor: Send + Sync + 'static {
+pub trait LoopExecutor: Send + Sync + 'static {
     /// Schedules `f` to execute on the Event Loop.
     ///
     /// Returns `Err(LoopError::Closed)` if the Event Loop has already been marked closed.
@@ -71,7 +71,7 @@ pub(crate) trait LoopExecutor: Send + Sync + 'static {
 /// across `UwsLoop::defer`, while [`mark_closed`](LoopExecutor::mark_closed)
 /// acquires the exclusive write lock. This guarantees that Event Loop teardown
 /// can never race with an in-flight `uws_loop_defer` call.
-pub(crate) struct UwsLoopAdapter {
+pub struct UwsLoopAdapter {
     uws_loop: UwsLoop,
     closed: RwLock<bool>,
 }

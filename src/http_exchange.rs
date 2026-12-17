@@ -450,7 +450,7 @@ impl<E: LoopExecutor> Drop for BodyStream<E> {
 /// Single-owner lifecycle of one HTTP request and its corresponding response.
 ///
 /// Owns the [`HttpRequest`] snapshot, shared app data, optional [`BodyStream`],
-/// client abort flag, staged status/headers, and Event Loop response handle.
+/// client abort flag, staged status/headers, and Event Loop [`LoopToken`].
 ///
 /// Dropping an unresponded, non-aborted `HttpExchange` logs a warning and
 /// automatically defers a `500 Internal Server Error` response so clients never

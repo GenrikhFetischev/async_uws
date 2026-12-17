@@ -45,10 +45,6 @@ pub(crate) trait UpgradeOps: Send + Sync + 'static {
     /// Rejects the upgrade with an HTTP status and optional body, removing
     /// both response and upgrade-context tokens from [`LoopHandleStore`].
     fn reject(&self, status: String, body: Option<Vec<u8>>);
-
-    /// Cleans up an unconsumed `WsUpgrade` on drop, removing both tokens and
-    /// sending `500 Internal Server Error` if the client has not aborted.
-    fn cleanup_unconsumed(&self);
 }
 
 struct NativeUpgradeOps<const SSL: bool> {
@@ -146,26 +142,6 @@ impl<const SSL: bool> UpgradeOps for NativeUpgradeOps<SSL> {
             Some(bytes) => res.end(Some(&bytes), true),
             None => res.end_without_body(true),
         }
-    }
-
-    fn cleanup_unconsumed(&self) {
-        let _ = LoopHandleStore::remove(self.upgrade_ctx_token);
-
-        if self.is_aborted.load(Ordering::Acquire) {
-            let _ = LoopHandleStore::remove(self.response_token);
-            return;
-        }
-
-        let Some(res) = LoopHandleStore::remove(self.response_token) else {
-            return;
-        };
-
-        if res.has_responded() {
-            return;
-        }
-
-        res.write_status("500 Internal Server Error");
-        res.end_without_body(true);
     }
 }
 
@@ -374,7 +350,7 @@ impl<const SSL: bool, E: LoopExecutor> Drop for WsUpgrade<SSL, E> {
 
         let ops = Arc::clone(&self.upgrade_ops);
         let _ = self.loop_bridge.defer(move || {
-            ops.cleanup_unconsumed();
+            ops.reject("500 Internal Server Error".to_string(), None);
         });
     }
 }
@@ -445,21 +421,6 @@ mod tests {
             let mut rec = res.recorded.lock().unwrap();
             rec.rejected_status = Some(status);
             rec.rejected_body = body;
-            rec.reject_count += 1;
-        }
-
-        fn cleanup_unconsumed(&self) {
-            let _ = LoopHandleStore::remove(self.upgrade_ctx_token);
-            if self.is_aborted.load(Ordering::Acquire) {
-                let _ = LoopHandleStore::remove(self.response_token);
-                return;
-            }
-            let Some(res) = LoopHandleStore::remove(self.response_token) else {
-                return;
-            };
-            let mut rec = res.recorded.lock().unwrap();
-            rec.rejected_status = Some("500 Internal Server Error".to_string());
-            rec.rejected_body = None;
             rec.reject_count += 1;
         }
     }

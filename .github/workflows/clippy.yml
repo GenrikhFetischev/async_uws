@@ -1,25 +1,34 @@
-on: push
-name: Clippy check
+name: CI
+
+on:
+  push:
+  pull_request:
+
 jobs:
-  clippy_check:
+  check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          submodules: 'recursive'
-          fetch-depth: 1
-      - run: rustup component add clippy
-      - run: |
-          sudo apt-get --assume-yes install libclang-dev
-          sudo apt-get --assume-yes install openssl
-          sudo apt-get --assume-yes install libssl-dev
-          sudo apt-get --assume-yes install build-essential
-          sudo apt-get --assume-yes install libuv1-dev
-          sudo apt-get --assume-yes install zlib1g-dev
-          sudo apt-get --assume-yes install pkg-config
-          sudo apt-get --assume-yes install git
-
-      - uses: actions-rs/clippy-check@v1
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          args: --release -- -D warnings
+          components: clippy
+      - name: Install native prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            libclang-dev \
+            libssl-dev \
+            libuv1-dev \
+            pkg-config \
+            zlib1g-dev
+      - name: Test and Clippy
+        # Pre-0.1.0: resolve sibling crates from main until 0.1.0 is published to crates.io.
+        run: |
+          cargo test \
+            --config 'patch.crates-io.libuwebsockets-sys.git="https://github.com/GenrikhFetischev/libuwebsockets-sys"' \
+            --config 'patch.crates-io.uwebsockets_rs.git="https://github.com/GenrikhFetischev/uwebsockets_rs"'
+          cargo clippy --all-targets \
+            --config 'patch.crates-io.libuwebsockets-sys.git="https://github.com/GenrikhFetischev/libuwebsockets-sys"' \
+            --config 'patch.crates-io.uwebsockets_rs.git="https://github.com/GenrikhFetischev/uwebsockets_rs"' \
+            -- -D warnings

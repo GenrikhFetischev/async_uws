@@ -1,9 +1,9 @@
+#![forbid(unsafe_code)]
+
 pub mod app;
 pub mod data_storage;
 pub mod http_exchange;
 pub mod http_request;
-pub mod websocket;
-pub mod ws_behavior;
 pub mod ws_message;
 pub mod ws_session;
 pub mod ws_upgrade;
@@ -11,7 +11,8 @@ pub mod ws_upgrade;
 pub mod loop_bridge;
 
 pub use http_exchange::{BodyStream, HttpError, HttpExchange};
-pub use ws_session::WsError;
+pub use ws_message::WsMessage;
+pub use ws_session::{WebSocketSession, WsError, WsReceiver, WsRouteSettings, WsSender};
 pub use ws_upgrade::WsUpgrade;
 
 pub mod uwebsockets_rs {

@@ -1,21 +1,39 @@
-#![forbid(unsafe_code)]
-
-//! Pure WebSocket fragmentation, unified FIFO outbound backpressure engine,
-//! typed [`WsError`], and the [`SocketTransport`] seam.
+//! Deep WebSocket session module (`WebSocketSession`, `WsSender`, `WsReceiver`,
+//! `WsRouteSettings`), pure frame [`Fragmenter`], unified FIFO outbound
+//! backpressure engine ([`OutboundQueue`]), typed [`WsError`], and the
+//! [`SocketTransport`] seam.
 //!
-//! This module contains zero `unsafe` code. Higher-level `WebSocketSession`,
-//! `WsSender`, `WsReceiver`, and native `uWebSockets` adapter glue build on
-//! top of these primitives.
+//! This module contains zero `unsafe` code. Loop-side per-socket state
+//! ([`WsLoopState`]) is stored directly in `uwebsockets_rs`'s typed
+//! `WebSocketStruct<SSL, WsLoopState<SSL>>` slot, and outbound/close
+//! operations dispatch onto the owning Event Loop thread via
+//! [`EventLoopBridge`] + [`LoopHandleStore`].
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
+use std::future::Future;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::sync::Notify;
-use uwebsockets_rs::websocket::{Opcode, SendStatus as NativeSendStatus};
+use uwebsockets_rs::http_request::HttpRequest as SyncHttpRequest;
+use uwebsockets_rs::http_response::HttpResponseStruct;
+use uwebsockets_rs::websocket::{Opcode, SendStatus as NativeSendStatus, WebSocketStruct};
+use uwebsockets_rs::websocket_behavior::{
+    CompressOptions, UpgradeContext, WebSocketBehavior as NativeWebSocketBehavior,
+};
 use uwebsockets_rs::UwsError;
 
-use crate::loop_bridge::LoopError;
+use crate::data_storage::SharedDataStorage;
+use crate::http_request::HttpRequest;
+use crate::loop_bridge::{
+    EventLoopBridge, LoopError, LoopExecutor, LoopHandleStore, LoopToken, UwsLoopAdapter,
+};
+use crate::ws_message::WsMessage;
+use crate::ws_upgrade::WsUpgrade;
 
 /// Default maximum outbound backpressure budget per WebSocket session (1 MiB).
 pub const DEFAULT_WS_MAX_BACKPRESSURE: usize = 1024 * 1024;
@@ -88,10 +106,8 @@ pub(crate) struct OutboundFrame {
 /// `O(N)` time after upfront UTF-8 validation, and splits [`Opcode::Binary`]
 /// (and all other non-text opcodes) on raw byte boundaries without requiring
 /// UTF-8.
-#[allow(dead_code)]
 pub(crate) struct Fragmenter;
 
-#[allow(dead_code)]
 impl Fragmenter {
     /// Splits `payload` into one or more [`OutboundFrame`]s of up to
     /// `chunk_size` bytes (or one full codepoint for `Opcode::Text` when
@@ -193,7 +209,6 @@ impl Fragmenter {
 ///
 /// Satisfied by the native `uWebSockets` adapter in production and by a fake
 /// adapter in unit tests.
-#[allow(dead_code)]
 pub(crate) trait SocketTransport {
     /// Attempts to write a single WebSocket frame to the underlying socket.
     fn send_frame(
@@ -221,7 +236,6 @@ pub(crate) trait SocketTransport {
 ///
 /// Driven directly on the owning Event Loop thread during sends and `drain`
 /// callbacks.
-#[allow(dead_code)]
 pub(crate) struct OutboundQueue {
     queue: VecDeque<OutboundFrame>,
     queued_bytes: usize,
@@ -230,7 +244,6 @@ pub(crate) struct OutboundQueue {
     drain_notify: Arc<Notify>,
 }
 
-#[allow(dead_code)]
 impl OutboundQueue {
     /// Creates an empty [`OutboundQueue`] with the given `max_backpressure`
     /// byte budget.
@@ -251,16 +264,19 @@ impl OutboundQueue {
     }
 
     /// Returns the total payload bytes currently queued in this FIFO buffer.
+    #[cfg(test)]
     pub(crate) fn queued_bytes(&self) -> usize {
         self.queued_bytes
     }
 
     /// Returns the number of pending frames in the queue.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.queue.len()
     }
 
     /// Returns `true` if there are no pending frames in the queue.
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
@@ -278,6 +294,7 @@ impl OutboundQueue {
     /// Rejects a single message whose total size exceeds `max_backpressure`
     /// immediately so senders never deadlock waiting for headroom that can
     /// never exist.
+    #[cfg(test)]
     pub(crate) fn check_single_message_size(&self, total_bytes: usize) -> Result<(), WsError> {
         if total_bytes > self.max_backpressure {
             return Err(WsError::BackpressureLimit {
@@ -394,12 +411,716 @@ impl OutboundQueue {
 }
 
 // ---------------------------------------------------------------------------
+// WsRouteSettings
+// ---------------------------------------------------------------------------
+
+/// Configuration for a WebSocket route registered via `App::ws`.
+#[derive(Debug, Clone)]
+pub struct WsRouteSettings {
+    pub compression: u32,
+    pub max_payload_length: u32,
+    pub idle_timeout: u16,
+    pub max_backpressure: u32,
+    pub close_on_backpressure_limit: bool,
+    pub reset_idle_timeout_on_send: bool,
+    pub send_pings_automatically: bool,
+    pub max_lifetime: u16,
+    pub inbound_channel_capacity: usize,
+}
+
+impl Default for WsRouteSettings {
+    fn default() -> Self {
+        let compressor: u32 = CompressOptions::SharedCompressor.into();
+        let decompressor: u32 = CompressOptions::SharedDecompressor.into();
+        WsRouteSettings {
+            compression: compressor | decompressor,
+            max_payload_length: 16 * 1024,
+            idle_timeout: 120,
+            max_backpressure: DEFAULT_WS_MAX_BACKPRESSURE as u32,
+            close_on_backpressure_limit: false,
+            reset_idle_timeout_on_send: true,
+            send_pings_automatically: true,
+            max_lifetime: 0,
+            inbound_channel_capacity: DEFAULT_WS_INBOUND_CAPACITY,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WsLoopState & NativeSocketTransport
+// ---------------------------------------------------------------------------
+
+/// Loop-thread-only per-socket state stored directly in `uwebsockets_rs`'s
+/// typed `WebSocketStruct<SSL, WsLoopState<SSL>>` user-data slot.
+pub(crate) struct WsLoopState<const SSL: bool> {
+    pub(crate) inbound_tx: mpsc::Sender<WsMessage>,
+    pub(crate) inbound_rx: Option<mpsc::Receiver<WsMessage>>,
+    pub(crate) is_open: Arc<AtomicBool>,
+    pub(crate) outbound: Rc<RefCell<OutboundQueue>>,
+    pub(crate) drain_notify: Arc<Notify>,
+    pub(crate) shared_data_storage: SharedDataStorage,
+    pub(crate) custom_user_data: SharedDataStorage,
+    pub(crate) ws_token: Option<LoopToken<WebSocketStruct<SSL, WsLoopState<SSL>>>>,
+}
+
+impl<const SSL: bool> WsLoopState<SSL> {
+    pub(crate) fn new(
+        max_backpressure: usize,
+        inbound_channel_capacity: usize,
+        shared_data_storage: SharedDataStorage,
+        custom_user_data: SharedDataStorage,
+    ) -> Self {
+        let (inbound_tx, inbound_rx) = mpsc::channel(inbound_channel_capacity.max(1));
+        let queue = OutboundQueue::new(max_backpressure);
+        let drain_notify = queue.drain_notify();
+        Self {
+            inbound_tx,
+            inbound_rx: Some(inbound_rx),
+            is_open: Arc::new(AtomicBool::new(true)),
+            outbound: Rc::new(RefCell::new(queue)),
+            drain_notify,
+            shared_data_storage,
+            custom_user_data,
+            ws_token: None,
+        }
+    }
+}
+
+/// Native Event Loop adapter implementing [`SocketTransport`] over
+/// [`WebSocketStruct`].
+struct NativeSocketTransport<'a, const SSL: bool>(&'a mut WebSocketStruct<SSL, WsLoopState<SSL>>);
+
+impl<const SSL: bool> SocketTransport for NativeSocketTransport<'_, SSL> {
+    fn send_frame(
+        &mut self,
+        data: &[u8],
+        opcode: Opcode,
+        compress: bool,
+        fin: bool,
+    ) -> Result<NativeSendStatus, UwsError> {
+        self.0.send_with_options(data, opcode, compress, fin)
+    }
+
+    fn buffered_amount(&self) -> usize {
+        self.0.get_buffered_amount() as usize
+    }
+
+    fn end(&mut self, code: i32, reason: Option<&str>) {
+        self.0.end(code, reason);
+    }
+}
+
+/// Delivers an inbound WebSocket message to the session's bounded channel.
+///
+/// If the channel is full (slow consumer), logs a warning and closes the
+/// socket cleanly with WebSocket code `1013` ("Try Again Later").
+pub(crate) fn dispatch_inbound_message(
+    inbound_tx: &mpsc::Sender<WsMessage>,
+    transport: &mut impl SocketTransport,
+    msg: WsMessage,
+) {
+    match inbound_tx.try_send(msg) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            log::warn!(
+                "[async_uws] Inbound WebSocket queue full; closing slow consumer with 1013"
+            );
+            transport.end(1013, Some("Try Again Later"));
+        }
+        Err(TrySendError::Closed(_)) => {
+            // Receiver was dropped by the application handler; ignore further frames.
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WsSessionOps seam (production NativeWsSessionOps + test fakes)
+// ---------------------------------------------------------------------------
+
+/// Result of attempting to enqueue and flush frames on the Event Loop thread.
+pub(crate) enum TryEnqueueResult {
+    /// Frames were enqueued (and flushed as far as transport allowed).
+    Sent,
+    /// Outbound queue or transport is temporarily at its backpressure limit;
+    /// caller should await `drain_notify` and retry with the returned frames.
+    Backpressured(VecDeque<OutboundFrame>),
+}
+
+/// Seam for loop-thread WebSocket outbound and close operations.
+///
+/// Every method is invoked strictly on the owning Event Loop thread inside an
+/// [`EventLoopBridge`] closure.
+pub(crate) trait WsSessionOps: Send + Sync + 'static {
+    fn try_enqueue_and_flush(
+        &self,
+        frames: VecDeque<OutboundFrame>,
+        total_bytes: usize,
+    ) -> Result<TryEnqueueResult, WsError>;
+
+    fn close_socket(&self, code: i32, reason: Option<String>) -> Result<(), WsError>;
+}
+
+struct NativeWsSessionOps<const SSL: bool> {
+    ws_token: LoopToken<WebSocketStruct<SSL, WsLoopState<SSL>>>,
+    is_open: Arc<AtomicBool>,
+}
+
+impl<const SSL: bool> WsSessionOps for NativeWsSessionOps<SSL> {
+    fn try_enqueue_and_flush(
+        &self,
+        frames: VecDeque<OutboundFrame>,
+        total_bytes: usize,
+    ) -> Result<TryEnqueueResult, WsError> {
+        if !self.is_open.load(Ordering::Acquire) {
+            return Err(WsError::Closed);
+        }
+
+        LoopHandleStore::with_mut(self.ws_token, |ws| {
+            let Some(outbound) = ws.user_data().map(|s| Rc::clone(&s.outbound)) else {
+                return Err(WsError::Closed);
+            };
+            let mut transport = NativeSocketTransport(ws);
+            let mut queue = outbound.borrow_mut();
+            if queue.is_closed() {
+                return Err(WsError::Closed);
+            }
+            if !queue.can_accept(total_bytes, transport.buffered_amount()) {
+                return Ok(TryEnqueueResult::Backpressured(frames));
+            }
+            queue.enqueue_and_flush(frames, &mut transport)?;
+            Ok(TryEnqueueResult::Sent)
+        })
+        .unwrap_or(Err(WsError::Closed))
+    }
+
+    fn close_socket(&self, code: i32, reason: Option<String>) -> Result<(), WsError> {
+        if !self.is_open.load(Ordering::Acquire) {
+            return Err(WsError::Closed);
+        }
+
+        // Remove the handle before `end()` so a synchronous `close` callback
+        // calling `LoopHandleStore::remove` does not re-entrantly borrow the slab.
+        let Some(ws) = LoopHandleStore::remove(self.ws_token) else {
+            return Err(WsError::Closed);
+        };
+        ws.end(code, reason.as_deref());
+        Ok(())
+    }
+}
+
+fn build_outbound_frames(
+    message: WsMessage,
+    compress: bool,
+    fin: bool,
+) -> Result<(VecDeque<OutboundFrame>, usize), WsError> {
+    match message {
+        WsMessage::Message(payload, opcode) => {
+            if fin && opcode == Opcode::Text && std::str::from_utf8(&payload).is_err() {
+                return Err(WsError::InvalidUtf8);
+            }
+            let total_bytes = payload.len();
+            let mut frames = VecDeque::with_capacity(1);
+            frames.push_back(OutboundFrame {
+                payload,
+                opcode,
+                compress,
+                fin,
+            });
+            Ok((frames, total_bytes))
+        }
+        WsMessage::Fragmented(payload, opcode, chunk_size) => {
+            let total_bytes = payload.len();
+            let frames = Fragmenter::fragment(payload, opcode, chunk_size, compress)?;
+            Ok((frames, total_bytes))
+        }
+        WsMessage::Ping(payload) => {
+            let payload = payload.unwrap_or_default();
+            let total_bytes = payload.len();
+            let mut frames = VecDeque::with_capacity(1);
+            frames.push_back(OutboundFrame {
+                payload,
+                opcode: Opcode::Ping,
+                compress: false,
+                fin: true,
+            });
+            Ok((frames, total_bytes))
+        }
+        WsMessage::Pong(payload) => {
+            let payload = payload.unwrap_or_default();
+            let total_bytes = payload.len();
+            let mut frames = VecDeque::with_capacity(1);
+            frames.push_back(OutboundFrame {
+                payload,
+                opcode: Opcode::Pong,
+                compress: false,
+                fin: true,
+            });
+            Ok((frames, total_bytes))
+        }
+        WsMessage::Close(..) => unreachable!("Close is handled before build_outbound_frames"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WsSender, WsReceiver, WebSocketSession
+// ---------------------------------------------------------------------------
+
+/// Cloneable async sender half of a [`WebSocketSession`].
+///
+/// Dispatches directly through [`EventLoopBridge`] and [`OutboundQueue`] with
+/// zero background `tokio::spawn` tasks.
+pub struct WsSender<const SSL: bool, E: LoopExecutor = UwsLoopAdapter> {
+    loop_bridge: EventLoopBridge<E>,
+    is_open: Arc<AtomicBool>,
+    drain_notify: Arc<Notify>,
+    max_backpressure: usize,
+    ops: Arc<dyn WsSessionOps>,
+}
+
+impl<const SSL: bool, E: LoopExecutor> Clone for WsSender<SSL, E> {
+    fn clone(&self) -> Self {
+        Self {
+            loop_bridge: self.loop_bridge.clone(),
+            is_open: Arc::clone(&self.is_open),
+            drain_notify: Arc::clone(&self.drain_notify),
+            max_backpressure: self.max_backpressure,
+            ops: Arc::clone(&self.ops),
+        }
+    }
+}
+
+impl<const SSL: bool, E: LoopExecutor> fmt::Debug for WsSender<SSL, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WsSender")
+            .field("is_open", &self.is_open())
+            .field("max_backpressure", &self.max_backpressure)
+            .finish()
+    }
+}
+
+impl<const SSL: bool, E: LoopExecutor> WsSender<SSL, E> {
+    /// Sends a WebSocket message with default options (`compress = false`, `fin = true`).
+    pub async fn send(&self, message: WsMessage) -> Result<(), WsError> {
+        self.send_with_options(message, false, true).await
+    }
+
+    /// Sends a WebSocket message with explicit `compress` and `fin` flags.
+    ///
+    /// - Rejects single messages larger than `max_backpressure` immediately
+    ///   with [`WsError::BackpressureLimit`].
+    /// - Suspends cleanly on transient backpressure until `drain` frees room,
+    ///   or returns [`WsError::Closed`] if the peer disconnects while waiting.
+    pub async fn send_with_options(
+        &self,
+        message: WsMessage,
+        compress: bool,
+        fin: bool,
+    ) -> Result<(), WsError> {
+        if !self.is_open() {
+            return Err(WsError::Closed);
+        }
+
+        if let WsMessage::Close(code, reason) = message {
+            return self.close(code, reason).await;
+        }
+
+        let (mut frames, total_bytes) = build_outbound_frames(message, compress, fin)?;
+
+        if total_bytes > self.max_backpressure {
+            return Err(WsError::BackpressureLimit {
+                limit: self.max_backpressure,
+            });
+        }
+
+        loop {
+            if !self.is_open() {
+                return Err(WsError::Closed);
+            }
+
+            // Register the waiter BEFORE checking/enqueuing on the Event Loop
+            // so a concurrent `drain` or `close` notification cannot be lost.
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let ops = Arc::clone(&self.ops);
+            let outcome = self
+                .loop_bridge
+                .call(move || ops.try_enqueue_and_flush(frames, total_bytes))
+                .await??;
+
+            match outcome {
+                TryEnqueueResult::Sent => return Ok(()),
+                TryEnqueueResult::Backpressured(returned_frames) => {
+                    frames = returned_frames;
+                    if !self.is_open() {
+                        return Err(WsError::Closed);
+                    }
+                    notified.await;
+                }
+            }
+        }
+    }
+
+    /// Initiates a clean WebSocket close handshake with `code` and optional `reason`.
+    pub async fn close(&self, code: i32, reason: Option<String>) -> Result<(), WsError> {
+        if !self.is_open() {
+            return Err(WsError::Closed);
+        }
+
+        let ops = Arc::clone(&self.ops);
+        self.loop_bridge
+            .call(move || ops.close_socket(code, reason))
+            .await?
+    }
+
+    /// Returns `true` if the WebSocket connection is currently open.
+    pub fn is_open(&self) -> bool {
+        self.is_open.load(Ordering::Acquire)
+    }
+}
+
+/// Async receiver half of a [`WebSocketSession`].
+#[derive(Debug)]
+pub struct WsReceiver {
+    inbound_rx: mpsc::Receiver<WsMessage>,
+}
+
+impl WsReceiver {
+    /// Receives the next inbound [`WsMessage`], or `None` once the session has
+    /// closed and all buffered messages have been consumed.
+    pub async fn recv(&mut self) -> Option<WsMessage> {
+        self.inbound_rx.recv().await
+    }
+}
+
+/// Async handle to an active WebSocket session.
+///
+/// Combines a bounded inbound [`WsReceiver`] and a backpressure-aware
+/// [`WsSender`], plus access to shared application data and per-connection
+/// upgrade data.
+pub struct WebSocketSession<const SSL: bool, E: LoopExecutor = UwsLoopAdapter> {
+    sender: WsSender<SSL, E>,
+    receiver: WsReceiver,
+    global_data_storage: SharedDataStorage,
+    per_connection_data_storage: SharedDataStorage,
+}
+
+impl<const SSL: bool, E: LoopExecutor> fmt::Debug for WebSocketSession<SSL, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebSocketSession")
+            .field("is_open", &self.is_open())
+            .finish()
+    }
+}
+
+impl<const SSL: bool> WebSocketSession<SSL, UwsLoopAdapter> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_native(
+        ws_token: LoopToken<WebSocketStruct<SSL, WsLoopState<SSL>>>,
+        loop_bridge: EventLoopBridge<UwsLoopAdapter>,
+        inbound_rx: mpsc::Receiver<WsMessage>,
+        is_open: Arc<AtomicBool>,
+        drain_notify: Arc<Notify>,
+        max_backpressure: usize,
+        global_data_storage: SharedDataStorage,
+        per_connection_data_storage: SharedDataStorage,
+    ) -> Self {
+        let ops: Arc<dyn WsSessionOps> = Arc::new(NativeWsSessionOps {
+            ws_token,
+            is_open: Arc::clone(&is_open),
+        });
+        Self {
+            sender: WsSender {
+                loop_bridge,
+                is_open,
+                drain_notify,
+                max_backpressure,
+                ops,
+            },
+            receiver: WsReceiver { inbound_rx },
+            global_data_storage,
+            per_connection_data_storage,
+        }
+    }
+}
+
+impl<const SSL: bool, E: LoopExecutor> WebSocketSession<SSL, E> {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_ops(
+        loop_bridge: EventLoopBridge<E>,
+        inbound_rx: mpsc::Receiver<WsMessage>,
+        is_open: Arc<AtomicBool>,
+        drain_notify: Arc<Notify>,
+        max_backpressure: usize,
+        global_data_storage: SharedDataStorage,
+        per_connection_data_storage: SharedDataStorage,
+        ops: Arc<dyn WsSessionOps>,
+    ) -> Self {
+        Self {
+            sender: WsSender {
+                loop_bridge,
+                is_open,
+                drain_notify,
+                max_backpressure,
+                ops,
+            },
+            receiver: WsReceiver { inbound_rx },
+            global_data_storage,
+            per_connection_data_storage,
+        }
+    }
+
+    /// Receives the next inbound [`WsMessage`], or `None` once the session has
+    /// closed and all buffered messages have been consumed.
+    pub async fn recv(&mut self) -> Option<WsMessage> {
+        self.receiver.recv().await
+    }
+
+    /// Sends a WebSocket message with default options (`compress = false`, `fin = true`).
+    pub async fn send(&self, message: WsMessage) -> Result<(), WsError> {
+        self.sender.send(message).await
+    }
+
+    /// Sends a WebSocket message with explicit `compress` and `fin` flags.
+    pub async fn send_with_options(
+        &self,
+        message: WsMessage,
+        compress: bool,
+        fin: bool,
+    ) -> Result<(), WsError> {
+        self.sender.send_with_options(message, compress, fin).await
+    }
+
+    /// Initiates a clean WebSocket close handshake with `code` and optional `reason`.
+    pub async fn close(&self, code: i32, reason: Option<String>) -> Result<(), WsError> {
+        self.sender.close(code, reason).await
+    }
+
+    /// Splits the session into a cloneable [`WsSender`] and [`WsReceiver`]
+    /// without spawning any background Tokio task.
+    pub fn split(self) -> (WsSender<SSL, E>, WsReceiver) {
+        (self.sender, self.receiver)
+    }
+
+    /// Looks up shared application state registered via `App::data`.
+    pub fn data<T: Send + Sync + Clone + 'static>(&self) -> Option<&T> {
+        self.global_data_storage.as_ref().get_data::<T>()
+    }
+
+    /// Looks up per-connection state attached during `WsUpgrade::upgrade`.
+    pub fn connection_data<T: Send + Sync + Clone + 'static>(&self) -> Option<&T> {
+        self.per_connection_data_storage.as_ref().get_data::<T>()
+    }
+
+    /// Returns `true` if the WebSocket connection is currently open.
+    pub fn is_open(&self) -> bool {
+        self.sender.is_open()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native WebSocketBehavior builder & Event Loop callbacks
+// ---------------------------------------------------------------------------
+
+pub(crate) fn build_ws_behavior<const SSL: bool, H, R, U>(
+    settings: WsRouteSettings,
+    loop_bridge: EventLoopBridge<UwsLoopAdapter>,
+    handler: H,
+    upgrade_hook: U,
+    global_data_storage: SharedDataStorage,
+) -> NativeWebSocketBehavior<SSL, WsLoopState<SSL>>
+where
+    H: (Fn(WebSocketSession<SSL>) -> R) + 'static + Send + Sync + Clone,
+    U: Fn(WsUpgrade<SSL>) + 'static + Send + Sync + Clone,
+    R: Future<Output = ()> + 'static + Send,
+{
+    let max_backpressure = settings.max_backpressure as usize;
+    let inbound_channel_capacity = settings.inbound_channel_capacity.max(1);
+    let loop_bridge_upgrade = loop_bridge.clone();
+    let loop_bridge_open = loop_bridge;
+
+    NativeWebSocketBehavior {
+        compression: settings.compression,
+        max_payload_length: settings.max_payload_length,
+        idle_timeout: settings.idle_timeout,
+        max_backpressure: settings.max_backpressure,
+        close_on_backpressure_limit: settings.close_on_backpressure_limit,
+        reset_idle_timeout_on_send: settings.reset_idle_timeout_on_send,
+        send_pings_automatically: settings.send_pings_automatically,
+        max_lifetime: settings.max_lifetime,
+        upgrade: Some(Box::new(
+            move |res: HttpResponseStruct<SSL>, mut req: SyncHttpRequest, ctx: UpgradeContext| {
+                let req = HttpRequest::from(&mut req);
+                let upgrade = WsUpgrade::<SSL>::from_native(
+                    res,
+                    req,
+                    ctx,
+                    global_data_storage.clone(),
+                    loop_bridge_upgrade.clone(),
+                    max_backpressure,
+                    inbound_channel_capacity,
+                );
+                upgrade_hook(upgrade);
+            },
+        )),
+        open: Some(Box::new(move |ws: WebSocketStruct<SSL, WsLoopState<SSL>>| {
+            let handler = handler.clone();
+            let loop_bridge = loop_bridge_open.clone();
+            let ws_token = LoopHandleStore::insert(ws);
+
+            let session_init = LoopHandleStore::with_mut(ws_token, |ws| {
+                let state = ws.user_data_mut()?;
+                state.ws_token = Some(ws_token);
+                let inbound_rx = state.inbound_rx.take()?;
+                Some((
+                    inbound_rx,
+                    Arc::clone(&state.is_open),
+                    Arc::clone(&state.drain_notify),
+                    state.outbound.borrow().max_backpressure(),
+                    Arc::clone(&state.shared_data_storage),
+                    Arc::clone(&state.custom_user_data),
+                ))
+            })
+            .flatten();
+
+            let Some((
+                inbound_rx,
+                is_open,
+                drain_notify,
+                max_backpressure,
+                shared_data_storage,
+                custom_user_data,
+            )) = session_init
+            else {
+                log::error!(
+                    "[async_uws] Missing WsLoopState on WebSocket open; closing session"
+                );
+                if let Some(ws) = LoopHandleStore::remove(ws_token) {
+                    ws.end(1011, Some("Internal Server Error"));
+                }
+                return;
+            };
+
+            let session = WebSocketSession::from_native(
+                ws_token,
+                loop_bridge,
+                inbound_rx,
+                is_open,
+                drain_notify,
+                max_backpressure,
+                shared_data_storage,
+                custom_user_data,
+            );
+
+            tokio::spawn(async move {
+                handler(session).await;
+            });
+        })),
+        message: Some(Box::new(on_message::<SSL>)),
+        ping: Some(Box::new(on_ping::<SSL>)),
+        pong: Some(Box::new(on_pong::<SSL>)),
+        close: Some(Box::new(on_close::<SSL>)),
+        drain: Some(Box::new(on_drain::<SSL>)),
+        subscription: Some(Box::new(on_subscription::<SSL>)),
+    }
+}
+
+fn on_message<const SSL: bool>(
+    mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
+    message: &[u8],
+    opcode: Opcode,
+) {
+    let Some(inbound_tx) = ws.user_data().map(|s| s.inbound_tx.clone()) else {
+        return;
+    };
+    let mut transport = NativeSocketTransport(&mut ws);
+    dispatch_inbound_message(
+        &inbound_tx,
+        &mut transport,
+        WsMessage::Message(message.to_vec(), opcode),
+    );
+}
+
+fn on_ping<const SSL: bool>(
+    mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
+    message: Option<&[u8]>,
+) {
+    let Some(inbound_tx) = ws.user_data().map(|s| s.inbound_tx.clone()) else {
+        return;
+    };
+    let mut transport = NativeSocketTransport(&mut ws);
+    dispatch_inbound_message(
+        &inbound_tx,
+        &mut transport,
+        WsMessage::Ping(message.map(Vec::from)),
+    );
+}
+
+fn on_pong<const SSL: bool>(
+    mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
+    message: Option<&[u8]>,
+) {
+    let Some(inbound_tx) = ws.user_data().map(|s| s.inbound_tx.clone()) else {
+        return;
+    };
+    let mut transport = NativeSocketTransport(&mut ws);
+    dispatch_inbound_message(
+        &inbound_tx,
+        &mut transport,
+        WsMessage::Pong(message.map(Vec::from)),
+    );
+}
+
+fn on_drain<const SSL: bool>(mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>) {
+    let Some(outbound) = ws.user_data().map(|s| Rc::clone(&s.outbound)) else {
+        return;
+    };
+    let mut transport = NativeSocketTransport(&mut ws);
+    let result = outbound.borrow_mut().flush(&mut transport);
+    if let Err(err) = result {
+        log::debug!("[async_uws] Error flushing WebSocket outbound queue on drain: {err}");
+    }
+}
+
+fn on_close<const SSL: bool>(
+    mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
+    code: i32,
+    reason: Option<&str>,
+) {
+    let Some(state) = ws.user_data_mut() else {
+        return;
+    };
+    state.is_open.store(false, Ordering::Release);
+    state.outbound.borrow_mut().mark_closed();
+    if let Some(ws_token) = state.ws_token.take() {
+        let _ = LoopHandleStore::remove(ws_token);
+    }
+    let _ = state
+        .inbound_tx
+        .try_send(WsMessage::Close(code, reason.map(String::from)));
+}
+
+fn on_subscription<const SSL: bool>(
+    _ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
+    topic: &str,
+    new_count: i32,
+    old_count: i32,
+) {
+    log::debug!(
+        "[async_uws] WebSocket subscription changed for topic '{topic}': {old_count} -> {new_count}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loop_bridge::TestLoopExecutor;
     use std::sync::Mutex;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -959,5 +1680,283 @@ mod tests {
         let (queue, transport) = &mut *guard;
         assert!(queue.is_closed());
         assert_eq!(queue.flush(transport), Err(WsError::Closed));
+    }
+
+    // ---- WebSocketSession, WsSender, WsReceiver & 1013 inbound policy tests ----
+
+    struct FakeWsSessionOps {
+        state: Arc<Mutex<(OutboundQueue, FakeSocketTransport)>>,
+        is_open: Arc<AtomicBool>,
+    }
+
+    impl WsSessionOps for FakeWsSessionOps {
+        fn try_enqueue_and_flush(
+            &self,
+            frames: VecDeque<OutboundFrame>,
+            total_bytes: usize,
+        ) -> Result<TryEnqueueResult, WsError> {
+            if !self.is_open.load(Ordering::Acquire) {
+                return Err(WsError::Closed);
+            }
+            let mut guard = self.state.lock().unwrap();
+            let (queue, transport) = &mut *guard;
+            if queue.is_closed() {
+                return Err(WsError::Closed);
+            }
+            if !queue.can_accept(total_bytes, transport.buffered_amount()) {
+                return Ok(TryEnqueueResult::Backpressured(frames));
+            }
+            queue.enqueue_and_flush(frames, transport)?;
+            Ok(TryEnqueueResult::Sent)
+        }
+
+        fn close_socket(&self, code: i32, reason: Option<String>) -> Result<(), WsError> {
+            if !self.is_open.load(Ordering::Acquire) {
+                return Err(WsError::Closed);
+            }
+            let mut guard = self.state.lock().unwrap();
+            let (queue, transport) = &mut *guard;
+            transport.end(code, reason.as_deref());
+            self.is_open.store(false, Ordering::Release);
+            queue.mark_closed();
+            Ok(())
+        }
+    }
+
+    struct SessionTestFixture {
+        session: WebSocketSession<false, TestLoopExecutor>,
+        inbound_tx: mpsc::Sender<WsMessage>,
+        is_open: Arc<AtomicBool>,
+        state: Arc<Mutex<(OutboundQueue, FakeSocketTransport)>>,
+    }
+
+    fn make_session_fixture(
+        executor: Arc<TestLoopExecutor>,
+        max_backpressure: usize,
+        inbound_capacity: usize,
+        transport: FakeSocketTransport,
+    ) -> SessionTestFixture {
+        use crate::data_storage::DataStorage;
+
+        let queue = OutboundQueue::new(max_backpressure);
+        let drain_notify = queue.drain_notify();
+        let is_open = Arc::new(AtomicBool::new(true));
+        let state = Arc::new(Mutex::new((queue, transport)));
+        let (inbound_tx, inbound_rx) = mpsc::channel(inbound_capacity);
+
+        let ops: Arc<dyn WsSessionOps> = Arc::new(FakeWsSessionOps {
+            state: Arc::clone(&state),
+            is_open: Arc::clone(&is_open),
+        });
+
+        let mut global = DataStorage::new();
+        global.add_data("global-cfg".to_string());
+        let mut conn = DataStorage::new();
+        conn.add_data(42u32);
+
+        let session = WebSocketSession::with_ops(
+            EventLoopBridge::from_arc(executor),
+            inbound_rx,
+            Arc::clone(&is_open),
+            drain_notify,
+            max_backpressure,
+            global.into(),
+            conn.into(),
+            ops,
+        );
+
+        SessionTestFixture {
+            session,
+            inbound_tx,
+            is_open,
+            state,
+        }
+    }
+
+    #[tokio::test]
+    async fn web_socket_session_send_recv_data_and_zero_spawn_split() {
+        let executor = Arc::new(TestLoopExecutor::eager());
+        let mut fixture = make_session_fixture(
+            Arc::clone(&executor),
+            1024,
+            8,
+            FakeSocketTransport::new(),
+        );
+
+        assert!(fixture.session.is_open());
+        assert_eq!(
+            fixture.session.data::<String>().map(String::as_str),
+            Some("global-cfg")
+        );
+        assert_eq!(fixture.session.connection_data::<u32>().copied(), Some(42));
+
+        // Send directly on WebSocketSession before splitting.
+        fixture.session.send("hello".into()).await.unwrap();
+        fixture
+            .session
+            .send_with_options(WsMessage::Ping(Some(b"p".to_vec())), false, true)
+            .await
+            .unwrap();
+
+        // Deliver an inbound message and receive it on WebSocketSession.
+        fixture.inbound_tx.try_send("from-peer".into()).unwrap();
+        assert_eq!(fixture.session.recv().await, Some("from-peer".into()));
+
+        // Zero-spawn split into cloneable WsSender + WsReceiver.
+        let (sender, mut receiver) = fixture.session.split();
+        let sender_clone = sender.clone();
+
+        sender
+            .send(WsMessage::new_fragmented(
+                b"abcdef".to_vec(),
+                Opcode::Binary,
+                3,
+            ))
+            .await
+            .unwrap();
+        sender_clone.send(WsMessage::Pong(None)).await.unwrap();
+
+        fixture
+            .inbound_tx
+            .try_send(WsMessage::Message(vec![1, 2, 3], Opcode::Binary))
+            .unwrap();
+        assert_eq!(
+            receiver.recv().await,
+            Some(WsMessage::Message(vec![1, 2, 3], Opcode::Binary))
+        );
+
+        // Close via WsSender.
+        sender
+            .close(1000, Some("normal".to_string()))
+            .await
+            .unwrap();
+        assert!(!sender.is_open());
+        assert_eq!(sender_clone.send("after-close".into()).await, Err(WsError::Closed));
+
+        let guard = fixture.state.lock().unwrap();
+        let payloads: Vec<(&[u8], Opcode, bool)> = guard
+            .1
+            .sent
+            .iter()
+            .map(|f| (f.payload.as_slice(), f.opcode, f.fin))
+            .collect();
+        assert_eq!(
+            payloads,
+            vec![
+                (b"hello".as_slice(), Opcode::Text, true),
+                (b"p".as_slice(), Opcode::Ping, true),
+                (b"abc".as_slice(), Opcode::Binary, false),
+                (b"def".as_slice(), Opcode::Continuation, true),
+                (b"".as_slice(), Opcode::Pong, true),
+            ]
+        );
+        assert_eq!(guard.1.ended, Some((1000, Some("normal".to_string()))));
+    }
+
+    #[tokio::test]
+    async fn ws_sender_suspends_on_backpressure_and_wakes_on_drain() {
+        let executor = Arc::new(TestLoopExecutor::eager());
+        let transport = FakeSocketTransport::with_script([
+            Ok(NativeSendStatus::Backpressure),
+            Ok(NativeSendStatus::Success),
+        ]);
+        let fixture = make_session_fixture(Arc::clone(&executor), 10, 8, transport);
+        let (sender, _receiver) = fixture.session.split();
+
+        // First 10-byte message hits Backpressure and fills the 10-byte budget.
+        sender.send(vec![b'a'; 10].into()).await.unwrap();
+
+        // Second 5-byte message must suspend until `drain` frees room.
+        let sender_task = {
+            let sender = sender.clone();
+            tokio::spawn(async move { sender.send(vec![b'b'; 5].into()).await })
+        };
+
+        tokio::task::yield_now().await;
+        assert!(!sender_task.is_finished());
+
+        // Simulate Event Loop `drain` event.
+        {
+            let mut guard = fixture.state.lock().unwrap();
+            let (queue, transport) = &mut *guard;
+            transport.drain_all();
+            queue.flush(transport).unwrap();
+        }
+
+        assert_eq!(sender_task.await.unwrap(), Ok(()));
+
+        let guard = fixture.state.lock().unwrap();
+        assert_eq!(guard.1.sent.len(), 2);
+        assert_eq!(guard.1.sent[0].payload, vec![b'a'; 10]);
+        assert_eq!(guard.1.sent[1].payload, vec![b'b'; 5]);
+    }
+
+    #[tokio::test]
+    async fn ws_sender_wakes_with_closed_when_socket_closes_while_waiting() {
+        let executor = Arc::new(TestLoopExecutor::eager());
+        let transport = FakeSocketTransport::with_script([Ok(NativeSendStatus::Backpressure)]);
+        let fixture = make_session_fixture(Arc::clone(&executor), 10, 8, transport);
+        let (sender, _receiver) = fixture.session.split();
+
+        // Fill the 10-byte backpressure budget.
+        sender.send(vec![b'x'; 10].into()).await.unwrap();
+
+        let sender_task = {
+            let sender = sender.clone();
+            tokio::spawn(async move { sender.send(vec![b'y'; 4].into()).await })
+        };
+
+        tokio::task::yield_now().await;
+        assert!(!sender_task.is_finished());
+
+        // Simulate peer disconnect (`on_close`).
+        fixture.is_open.store(false, Ordering::Release);
+        {
+            let mut guard = fixture.state.lock().unwrap();
+            guard.0.mark_closed();
+        }
+
+        assert_eq!(sender_task.await.unwrap(), Err(WsError::Closed));
+    }
+
+    #[tokio::test]
+    async fn ws_sender_rejects_oversized_single_message_immediately() {
+        let executor = Arc::new(TestLoopExecutor::eager());
+        let fixture = make_session_fixture(
+            Arc::clone(&executor),
+            16,
+            8,
+            FakeSocketTransport::new(),
+        );
+        let (sender, _receiver) = fixture.session.split();
+
+        let err = sender.send(vec![b'z'; 17].into()).await.unwrap_err();
+        assert_eq!(err, WsError::BackpressureLimit { limit: 16 });
+        assert!(fixture.state.lock().unwrap().1.sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bounded_inbound_channel_closes_slow_consumer_with_1013() {
+        let (inbound_tx, inbound_rx) = mpsc::channel::<WsMessage>(2);
+        let mut transport = FakeSocketTransport::new();
+
+        // Fill the bounded inbound channel to capacity (2).
+        dispatch_inbound_message(&inbound_tx, &mut transport, "msg-1".into());
+        dispatch_inbound_message(&inbound_tx, &mut transport, "msg-2".into());
+        assert_eq!(transport.ended, None);
+
+        // Third message overflows the slow consumer -> must close with 1013.
+        dispatch_inbound_message(&inbound_tx, &mut transport, "msg-3".into());
+        assert_eq!(
+            transport.ended,
+            Some((1013, Some("Try Again Later".to_string())))
+        );
+
+        // Already-buffered messages remain intact in FIFO order.
+        let mut receiver = WsReceiver { inbound_rx };
+        assert_eq!(receiver.recv().await, Some("msg-1".into()));
+        assert_eq!(receiver.recv().await, Some("msg-2".into()));
+        drop(inbound_tx);
+        assert_eq!(receiver.recv().await, None);
     }
 }

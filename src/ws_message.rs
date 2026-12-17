@@ -1,9 +1,6 @@
-use std::collections::VecDeque;
 use uwebsockets_rs::websocket::Opcode;
 
-use crate::loop_bridge::EventLoopBridge;
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WsMessage {
     Message(Vec<u8>, Opcode),
     Fragmented(Vec<u8>, Opcode, usize),
@@ -14,59 +11,23 @@ pub enum WsMessage {
 
 impl WsMessage {
     pub fn is_fragmented(&self) -> bool {
-        match self {
-            WsMessage::Message(_, _) => false,
-            WsMessage::Ping(_) => false,
-            WsMessage::Pong(_) => false,
-            WsMessage::Close(_, _) => false,
-            WsMessage::Fragmented(_, _, _) => true,
-        }
-    }
-    pub fn is_msg(&self) -> bool {
-        match self {
-            WsMessage::Message(_, _) => true,
-            WsMessage::Ping(_) => false,
-            WsMessage::Pong(_) => false,
-            WsMessage::Close(_, _) => false,
-            WsMessage::Fragmented(_, _, _) => false,
-        }
-    }
-    pub fn is_ping(&self) -> bool {
-        match self {
-            WsMessage::Message(_, _) => false,
-            WsMessage::Ping(_) => true,
-            WsMessage::Pong(_) => false,
-            WsMessage::Close(_, _) => false,
-            WsMessage::Fragmented(_, _, _) => false,
-        }
-    }
-    pub fn is_pong(&self) -> bool {
-        match self {
-            WsMessage::Message(_, _) => false,
-            WsMessage::Ping(_) => false,
-            WsMessage::Pong(_) => true,
-            WsMessage::Close(_, _) => false,
-            WsMessage::Fragmented(_, _, _) => false,
-        }
-    }
-    pub fn is_close(&self) -> bool {
-        match self {
-            WsMessage::Message(_, _) => false,
-            WsMessage::Ping(_) => false,
-            WsMessage::Pong(_) => false,
-            WsMessage::Close(_, _) => true,
-            WsMessage::Fragmented(_, _, _) => false,
-        }
+        matches!(self, WsMessage::Fragmented(_, _, _))
     }
 
-    pub fn is_chunk(&self) -> bool {
-        match self {
-            WsMessage::Message(_, _) => false,
-            WsMessage::Ping(_) => false,
-            WsMessage::Pong(_) => false,
-            WsMessage::Close(_, _) => false,
-            WsMessage::Fragmented(_, _, _) => false,
-        }
+    pub fn is_msg(&self) -> bool {
+        matches!(self, WsMessage::Message(_, _))
+    }
+
+    pub fn is_ping(&self) -> bool {
+        matches!(self, WsMessage::Ping(_))
+    }
+
+    pub fn is_pong(&self) -> bool {
+        matches!(self, WsMessage::Pong(_))
+    }
+
+    pub fn is_close(&self) -> bool {
+        matches!(self, WsMessage::Close(_, _))
     }
 
     pub fn new_fragmented(payload: Vec<u8>, opcode: Opcode, chunk_size: usize) -> Self {
@@ -76,12 +37,13 @@ impl WsMessage {
 
 impl From<String> for WsMessage {
     fn from(value: String) -> Self {
-        WsMessage::Message(Vec::from(value.as_bytes()), Opcode::Text)
+        WsMessage::Message(value.into_bytes(), Opcode::Text)
     }
 }
+
 impl From<&str> for WsMessage {
     fn from(value: &str) -> Self {
-        WsMessage::Message(Vec::from(value.as_bytes()), Opcode::Text)
+        WsMessage::Message(value.as_bytes().to_vec(), Opcode::Text)
     }
 }
 
@@ -93,12 +55,6 @@ impl From<Vec<u8>> for WsMessage {
 
 impl From<&[u8]> for WsMessage {
     fn from(value: &[u8]) -> Self {
-        WsMessage::Message(value.into(), Opcode::Binary)
+        WsMessage::Message(value.to_vec(), Opcode::Binary)
     }
-}
-
-#[derive(Debug)]
-pub struct PendingChunks {
-    pub(crate) loop_bridge: EventLoopBridge,
-    pub chunks: VecDeque<(Vec<u8>, Opcode, bool, bool)>,
 }

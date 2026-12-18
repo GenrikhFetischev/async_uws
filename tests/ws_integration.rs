@@ -418,56 +418,32 @@ async fn ws_fragmented_utf8_and_binary_roundtrip() {
 
 #[tokio::test]
 async fn ws_backpressure_slow_reader_ordered_no_drops() {
-    const MESSAGE_COUNT: usize = 150;
-    const PAYLOAD_SIZE: usize = 2048;
+    const MESSAGE_COUNT: usize = 512;
+    const PAYLOAD_SIZE: usize = 32 * 1024;
 
-    let (send_done_tx, send_done_rx) = oneshot::channel::<Result<(), String>>();
-    let send_done_tx = Arc::new(Mutex::new(Some(send_done_tx)));
-
-    let handle =
-        ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, move |app| {
-            let settings = WsRouteSettings {
-                // Disable permessage-deflate so payload sizes map 1:1 to wire bytes,
-                // and use a small max_backpressure budget to force drain pauses.
-                compression: 0,
-                max_backpressure: 4096,
-                close_on_backpressure_limit: false,
-                ..WsRouteSettings::default()
-            };
-
-            app.ws(
-                "/burst",
-                settings,
-                move |session| {
-                    let send_done_tx = Arc::clone(&send_done_tx);
-                    async move {
-                        let mut outcome = Ok(());
-                        for seq in 0..MESSAGE_COUNT {
-                            let mut payload = vec![b'X'; PAYLOAD_SIZE];
-                            let prefix = format!("{seq:06}:");
-                            payload[..prefix.len()].copy_from_slice(prefix.as_bytes());
-                            if let Err(err) = session
-                                .send(WsMessage::Message(payload, Opcode::Binary))
-                                .await
-                            {
-                                outcome = Err(format!("send failed at seq {seq}: {err}"));
-                                break;
-                            }
-                        }
-                        if let Some(tx) = send_done_tx.lock().await.take() {
-                            let _ = tx.send(outcome);
-                        }
-                    }
-                },
-                |upgrade| {
-                    let _ = upgrade.default_upgrade();
-                },
-            );
+    let handle = async_uws::App::new()
+        .ws_config(WsRouteSettings {
+            compression: 0,
+            max_backpressure: PAYLOAD_SIZE as u32,
+            ..Default::default()
         })
+        .ws("/burst", |session| async move {
+            for seq in 0..MESSAGE_COUNT {
+                let mut payload = vec![b'X'; PAYLOAD_SIZE];
+                let prefix = format!("{seq:06}:");
+                payload[..prefix.len()].copy_from_slice(prefix.as_bytes());
+                session
+                    .send(async_uws::Message::Binary(payload.into()))
+                    .await?;
+            }
+            session.flush().await?;
+            session.close(1000, None).await
+        })
+        .bind("127.0.0.1:0")
         .await
-        .expect("server spawn should succeed");
+        .unwrap();
 
-    let url = format!("ws://{}/burst", handle.addr());
+    let url = format!("ws://{}/burst", handle.local_addr());
     let (mut ws, _) = timeout(TEST_TIMEOUT, connect_async(&url))
         .await
         .expect("WS connect timed out")
@@ -500,13 +476,17 @@ async fn ws_backpressure_slow_reader_ordered_no_drops() {
         received += 1;
     }
 
-    let send_result = timeout(TEST_TIMEOUT, send_done_rx)
+    let end = timeout(TEST_TIMEOUT, ws.next())
         .await
-        .expect("waiting for server burst completion timed out")
-        .expect("server burst channel closed");
-    assert_eq!(send_result, Ok(()));
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(end, Message::Close(Some(frame)) if u16::from(frame.code) == 1000));
+    assert!(
+        handle.stats().ws_drains > 0,
+        "burst never reached backpressure"
+    );
 
-    let _ = ws.close(None).await;
     timeout(TEST_TIMEOUT, handle.shutdown())
         .await
         .expect("shutdown timed out")

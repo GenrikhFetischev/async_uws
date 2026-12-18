@@ -423,3 +423,152 @@ async fn tls_wss_echo_and_ping_pong() {
         .expect("WSS server shutdown timed out")
         .expect("WSS server shutdown failed");
 }
+
+async fn check_ws_upgrade<const SSL: bool, S, F>(
+    options: UsSocketContextOptions,
+    connect: impl Fn(std::net::SocketAddr) -> F,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: std::future::Future<Output = S>,
+{
+    let server = ServerHarness::spawn::<SSL, _>(options, 0, |app| {
+        app.ws(
+            "/compressed",
+            WsRouteSettings {
+                fragment_size: Some(3),
+                ..Default::default()
+            },
+            |mut session| async move {
+                if let Some(message) = session.recv().await {
+                    let _ = session.send(message).await;
+                }
+            },
+            |upgrade| {
+                let _ = upgrade.default_upgrade();
+            },
+        );
+    })
+    .await
+    .unwrap();
+
+    for key in ["!!!!!!!!!!!!!!!!!!!!!!!!", "dGhlIHNhbXBsZSBub25jZQ=="] {
+        let mut stream = connect(server.local_addr()).await;
+        let request = format!(
+            "GET /compressed HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+            Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\
+            Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") {
+            response.push(stream.read_u8().await.unwrap());
+        }
+        let headers = String::from_utf8(response).unwrap().to_ascii_lowercase();
+        if key == "!!!!!!!!!!!!!!!!!!!!!!!!" {
+            assert!(headers.starts_with("http/1.1 400 "), "{headers}");
+            continue;
+        }
+        assert!(headers.starts_with("http/1.1 101 "), "{headers}");
+        assert!(
+            headers.contains("sec-websocket-extensions: permessage-deflate"),
+            "{headers}"
+        );
+
+        // RFC 7692 §7.2.2 compressed "Hello", fragmented with a zero mask per frame.
+        stream
+            .write_all(&[
+                0x41, 0x83, 0, 0, 0, 0, 0xf2, 0x48, 0xcd, 0x80, 0x84, 0, 0, 0, 0, 0xc9, 0xc9, 0x07,
+                0x00,
+            ])
+            .await
+            .unwrap();
+        let mut echo = [0; 9];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"\x01\x03Hel\x80\x02lo");
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plain_ws_compressed_fragments_and_rejection() {
+    timeout(
+        TEST_TIMEOUT,
+        check_ws_upgrade::<false, _, _>(Default::default(), |addr| async move {
+            TcpStream::connect(addr).await.unwrap()
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn tls_ws_compressed_fragments_and_rejection() {
+    let tls = create_ephemeral_tls_fixture();
+    timeout(
+        TEST_TIMEOUT,
+        check_ws_upgrade::<true, _, _>(tls.server_options, |addr| {
+            let connector = tls.client_connector.clone();
+            async move {
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                connector
+                    .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                    .await
+                    .unwrap()
+            }
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ws_loop_defer_races_owner_shutdown() {
+    use async_uws::uwebsockets_rs::{uws_loop::get_loop, UwsError};
+    use tokio::sync::oneshot;
+    let (tx, rx) = oneshot::channel();
+    let server = ServerHarness::spawn::<false, _>(Default::default(), 0, move |_| {
+        tx.send(get_loop()).unwrap();
+    })
+    .await
+    .unwrap();
+    let handle = rx.await.unwrap();
+    let owner = handle.owner_thread();
+
+    // Every operation owns a distinct sender. Running returns the thread ID,
+    // cancellation closes the channel, and an empty channel means a leak.
+    let submit = || {
+        let (tx, rx) = oneshot::channel();
+        let result = handle.defer(move || {
+            let _ = tx.send(std::thread::current().id());
+        });
+        (result, rx)
+    };
+    let (first, ran) = submit();
+    first.unwrap();
+    assert_eq!(timeout(TEST_TIMEOUT, ran).await.unwrap().unwrap(), owner);
+
+    let race = async {
+        let mut operations = Vec::new();
+        for _ in 0..512 {
+            operations.push(submit());
+            tokio::task::yield_now().await;
+        }
+        operations
+    };
+    let (operations, shutdown) = timeout(TEST_TIMEOUT, async {
+        tokio::join!(biased; race, server.shutdown())
+    })
+    .await
+    .unwrap();
+    shutdown.unwrap();
+    assert!(operations[0].0.is_ok());
+    for (result, mut rx) in operations {
+        match (result, rx.try_recv()) {
+            (Ok(()), Ok(thread)) => assert_eq!(thread, owner),
+            (Ok(()) | Err(UwsError::LoopClosed), Err(oneshot::error::TryRecvError::Closed)) => {}
+            outcome => panic!("unexpected defer outcome {outcome:?}"),
+        }
+    }
+    assert!(matches!(handle.defer(|| {}), Err(UwsError::LoopClosed)));
+}

@@ -524,8 +524,8 @@ async fn tls_ws_compressed_fragments_and_rejection() {
 
 #[tokio::test]
 async fn ws_loop_defer_races_owner_shutdown() {
-    use async_uws::uwebsockets_rs::{uws_loop::get_loop, UwsError};
     use tokio::sync::oneshot;
+    use uwebsockets_rs::{uws_loop::get_loop, UwsError};
     let (tx, rx) = oneshot::channel();
     let server = ServerHarness::spawn::<false, _>(Default::default(), 0, move |_| {
         tx.send(get_loop()).unwrap();

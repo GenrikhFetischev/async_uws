@@ -68,6 +68,6 @@ jobs:
         env:
           RUSTFLAGS: "-Z sanitizer=address"
         run: |
-          cargo test \
+          cargo test --target x86_64-unknown-linux-gnu \
             --config 'patch.crates-io.libuwebsockets-sys.git="https://github.com/GenrikhFetischev/libuwebsockets-sys"' \
             --config 'patch.crates-io.uwebsockets_rs.git="https://github.com/GenrikhFetischev/uwebsockets_rs"'

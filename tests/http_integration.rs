@@ -1,0 +1,398 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_uws::uwebsockets_rs::UsSocketContextOptions;
+use async_uws::{HttpError, ServerHarness};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{oneshot, Mutex, Notify};
+use tokio::time::timeout;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct RawHttpResponse {
+    status_line: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl RawHttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+async fn send_raw_http(addr: SocketAddr, raw_request: &[u8]) -> RawHttpResponse {
+    let mut stream = timeout(TEST_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .expect("TCP connect timed out")
+        .expect("TCP connect failed");
+
+    timeout(TEST_TIMEOUT, stream.write_all(raw_request))
+        .await
+        .expect("HTTP request write timed out")
+        .expect("HTTP request write failed");
+    timeout(TEST_TIMEOUT, stream.flush())
+        .await
+        .expect("HTTP request flush timed out")
+        .expect("HTTP request flush failed");
+
+    let mut response_bytes = Vec::new();
+    timeout(TEST_TIMEOUT, stream.read_to_end(&mut response_bytes))
+        .await
+        .expect("HTTP response read timed out")
+        .expect("HTTP response read failed");
+
+    parse_http_response(&response_bytes)
+}
+
+fn parse_http_response(raw: &[u8]) -> RawHttpResponse {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response missing CRLFCRLF header terminator");
+
+    let head = std::str::from_utf8(&raw[..sep]).expect("HTTP response head should be UTF-8");
+    let mut lines = head.split("\r\n");
+    let status_line = lines
+        .next()
+        .expect("HTTP response missing status line")
+        .to_string();
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+
+    let body = raw[sep + 4..].to_vec();
+    RawHttpResponse {
+        status_line,
+        headers,
+        body,
+    }
+}
+
+#[tokio::test]
+async fn http_get_headers_query_and_status() {
+    let handle = ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, |app| {
+        app.get("/items", |mut exchange| async move {
+            let req = exchange.request().clone();
+            let custom_hdr = req.get_header("x-custom-req").unwrap_or("").to_string();
+            let payload = format!(
+                "url={};full_url={};hdr={}",
+                req.url, req.full_url, custom_hdr
+            );
+
+            exchange
+                .status("201 Created")
+                .header("x-custom-res", "created-ok");
+            exchange
+                .respond(Some(payload.into_bytes()), true)
+                .await
+                .expect("respond should succeed");
+        });
+    })
+    .await
+    .expect("server spawn should succeed");
+
+    let req = concat!(
+        "GET /items?foo=bar&baz=42 HTTP/1.1\r\n",
+        "Host: localhost\r\n",
+        "X-Custom-Req: hello-uws\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+    );
+
+    let res = send_raw_http(handle.addr(), req.as_bytes()).await;
+    assert_eq!(res.status_line, "HTTP/1.1 201 Created");
+    assert_eq!(res.header("x-custom-res"), Some("created-ok"));
+    assert_eq!(
+        String::from_utf8(res.body).expect("body should be UTF-8"),
+        "url=/items;full_url=/items?foo=bar&baz=42;hdr=hello-uws"
+    );
+
+    timeout(TEST_TIMEOUT, handle.shutdown())
+        .await
+        .expect("shutdown timed out")
+        .expect("shutdown failed");
+}
+
+#[tokio::test]
+async fn http_post_content_length_and_chunked_body() {
+    let handle = ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, |app| {
+        app.post("/echo", |mut exchange| async move {
+            let body = exchange
+                .read_body()
+                .await
+                .expect("read_body should succeed")
+                .unwrap_or_default();
+            exchange.status("200 OK");
+            exchange
+                .respond(Some(body), true)
+                .await
+                .expect("respond should succeed");
+        });
+    })
+    .await
+    .expect("server spawn should succeed");
+
+    // 1. POST with Content-Length
+    let cl_payload = b"hello content-length body with bytes \x00\x01\xfe\xff";
+    let mut cl_req = format!(
+        "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        cl_payload.len()
+    )
+    .into_bytes();
+    cl_req.extend_from_slice(cl_payload);
+
+    let cl_res = send_raw_http(handle.addr(), &cl_req).await;
+    assert_eq!(cl_res.status_line, "HTTP/1.1 200 OK");
+    assert_eq!(cl_res.body, cl_payload);
+
+    // 2. POST with Transfer-Encoding: chunked (multi-chunk body sent in stages)
+    let mut stream = timeout(TEST_TIMEOUT, TcpStream::connect(handle.addr()))
+        .await
+        .expect("TCP connect timed out")
+        .expect("TCP connect failed");
+
+    let head = concat!(
+        "POST /echo HTTP/1.1\r\n",
+        "Host: localhost\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let chunks: &[&[u8]] = &[b"first-chunk-", b"second-chunk-", b"third-chunk-end!"];
+    let mut expected_body = Vec::new();
+    for chunk in chunks {
+        expected_body.extend_from_slice(chunk);
+        let mut wire = format!("{:x}\r\n", chunk.len()).into_bytes();
+        wire.extend_from_slice(chunk);
+        wire.extend_from_slice(b"\r\n");
+        stream.write_all(&wire).await.unwrap();
+        stream.flush().await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    stream.write_all(b"0\r\n\r\n").await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut raw_res = Vec::new();
+    timeout(TEST_TIMEOUT, stream.read_to_end(&mut raw_res))
+        .await
+        .expect("chunked response read timed out")
+        .expect("chunked response read failed");
+
+    let chunked_res = parse_http_response(&raw_res);
+    assert_eq!(chunked_res.status_line, "HTTP/1.1 200 OK");
+    assert_eq!(chunked_res.body, expected_body);
+
+    timeout(TEST_TIMEOUT, handle.shutdown())
+        .await
+        .expect("shutdown timed out")
+        .expect("shutdown failed");
+}
+
+#[tokio::test]
+async fn http_max_body_size_rejects_oversized_payload() {
+    let (err_tx, err_rx) = oneshot::channel::<HttpError>();
+    let err_tx = Arc::new(Mutex::new(Some(err_tx)));
+
+    let handle =
+        ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, move |app| {
+            app.max_body_size(64);
+            app.post("/upload", move |mut exchange| {
+                let err_tx = Arc::clone(&err_tx);
+                async move {
+                    match exchange.read_body().await {
+                        Ok(_) => {
+                            exchange.status("200 OK");
+                            let _ = exchange.respond(Some(b"unexpected".to_vec()), true).await;
+                        }
+                        Err(err) => {
+                            if let Some(tx) = err_tx.lock().await.take() {
+                                let _ = tx.send(err.clone());
+                            }
+                            exchange.status("413 Payload Too Large");
+                            let _ = exchange
+                                .respond(Some(err.to_string().into_bytes()), true)
+                                .await;
+                        }
+                    }
+                }
+            });
+        })
+        .await
+        .expect("server spawn should succeed");
+
+    let oversized = vec![b'A'; 128];
+    let mut req = format!(
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        oversized.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&oversized);
+
+    let res = send_raw_http(handle.addr(), &req).await;
+    assert_eq!(res.status_line, "HTTP/1.1 413 Payload Too Large");
+
+    let observed_err = timeout(TEST_TIMEOUT, err_rx)
+        .await
+        .expect("waiting for handler error timed out")
+        .expect("handler error channel closed");
+    assert_eq!(observed_err, HttpError::PayloadTooLarge { limit: 64 });
+
+    timeout(TEST_TIMEOUT, handle.shutdown())
+        .await
+        .expect("shutdown timed out")
+        .expect("shutdown failed");
+}
+
+#[tokio::test]
+async fn http_client_abort_mid_handler_does_not_crash() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (result_tx, result_rx) = oneshot::channel::<Result<(), HttpError>>();
+    let result_tx = Arc::new(Mutex::new(Some(result_tx)));
+
+    let entered_srv = Arc::clone(&entered);
+    let release_srv = Arc::clone(&release);
+
+    let handle =
+        ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, move |app| {
+            app.get("/slow", move |exchange| {
+                let entered = Arc::clone(&entered_srv);
+                let release = Arc::clone(&release_srv);
+                let result_tx = Arc::clone(&result_tx);
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+
+                    // Wait briefly for the event loop to process the client's TCP FIN/RST
+                    // before attempting to write the response.
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    while !exchange.is_aborted() && tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+
+                    let res = exchange.respond(Some(b"too late".to_vec()), true).await;
+                    if let Some(tx) = result_tx.lock().await.take() {
+                        let _ = tx.send(res);
+                    }
+                }
+            });
+
+            app.get("/health", |exchange| async move {
+                let _ = exchange.respond(Some(b"alive".to_vec()), true).await;
+            });
+        })
+        .await
+        .expect("server spawn should succeed");
+
+    // Connect and send a request, wait until handler is running, then abruptly drop the socket.
+    let mut stream = timeout(TEST_TIMEOUT, TcpStream::connect(handle.addr()))
+        .await
+        .expect("TCP connect timed out")
+        .expect("TCP connect failed");
+    stream
+        .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+
+    timeout(TEST_TIMEOUT, entered.notified())
+        .await
+        .expect("handler never started");
+
+    drop(stream);
+    release.notify_one();
+
+    let handler_res = timeout(TEST_TIMEOUT, result_rx)
+        .await
+        .expect("waiting for handler result timed out")
+        .expect("handler result channel closed");
+    assert_eq!(handler_res, Err(HttpError::Aborted));
+
+    // Confirm server remains completely healthy for subsequent requests.
+    let health = send_raw_http(
+        handle.addr(),
+        b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(health.status_line, "HTTP/1.1 200 OK");
+    assert_eq!(health.body, b"alive");
+
+    timeout(TEST_TIMEOUT, handle.shutdown())
+        .await
+        .expect("shutdown timed out")
+        .expect("shutdown failed");
+}
+
+#[tokio::test]
+async fn http_dropped_exchange_returns_500_fallback() {
+    let handle = ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, |app| {
+        app.get("/drop", |exchange| async move {
+            drop(exchange);
+        });
+    })
+    .await
+    .expect("server spawn should succeed");
+
+    let res = send_raw_http(
+        handle.addr(),
+        b"GET /drop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status_line, "HTTP/1.1 500 Internal Server Error");
+
+    timeout(TEST_TIMEOUT, handle.shutdown())
+        .await
+        .expect("shutdown timed out")
+        .expect("shutdown failed");
+}
+
+#[tokio::test]
+async fn http_panicking_handler_does_not_crash_server() {
+    let handle = ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, |app| {
+        app.get("/panic", |exchange| async move {
+            let _keep_alive_until_unwind = exchange;
+            panic!("intentional handler panic for integration test");
+        });
+
+        app.get("/ok", |exchange| async move {
+            let _ = exchange
+                .respond(Some(b"still-healthy".to_vec()), true)
+                .await;
+        });
+    })
+    .await
+    .expect("server spawn should succeed");
+
+    let res = send_raw_http(
+        handle.addr(),
+        b"GET /panic HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status_line, "HTTP/1.1 500 Internal Server Error");
+
+    let ok_res = send_raw_http(
+        handle.addr(),
+        b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(ok_res.status_line, "HTTP/1.1 200 OK");
+    assert_eq!(ok_res.body, b"still-healthy");
+
+    timeout(TEST_TIMEOUT, handle.shutdown())
+        .await
+        .expect("shutdown timed out")
+        .expect("shutdown failed");
+}

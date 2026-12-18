@@ -1,0 +1,255 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_uws::uwebsockets_rs::UsSocketContextOptions;
+use async_uws::{ServerHarness, WsMessage, WsRouteSettings};
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_http_and_ws_storm_then_graceful_shutdown() {
+    let handle = ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, |app| {
+        app.get("/ping", |exchange| async move {
+            let url = exchange.request().full_url.clone();
+            let _ = exchange.respond(Some(url.into_bytes()), true).await;
+        });
+
+        app.ws(
+            "/ws",
+            WsRouteSettings::default(),
+            |mut session| async move {
+                while let Some(msg) = session.recv().await {
+                    match msg {
+                        WsMessage::Message(payload, opcode) => {
+                            if session
+                                .send(WsMessage::Message(payload, opcode))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        WsMessage::Close(_, _) => break,
+                        _ => {}
+                    }
+                }
+            },
+            |upgrade| {
+                let _ = upgrade.default_upgrade();
+            },
+        );
+    })
+    .await
+    .expect("server spawn should succeed");
+
+    let addr = handle.addr();
+
+    // Spawn 20 concurrent HTTP requests.
+    let mut http_tasks = Vec::with_capacity(20);
+    for idx in 0..20usize {
+        http_tasks.push(tokio::spawn(async move {
+            let mut stream = timeout(TEST_TIMEOUT, TcpStream::connect(addr))
+                .await
+                .expect("HTTP connect timed out")
+                .expect("HTTP connect failed");
+
+            let path = format!("/ping?id={idx}");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut buf = Vec::new();
+            timeout(TEST_TIMEOUT, stream.read_to_end(&mut buf))
+                .await
+                .expect("HTTP read timed out")
+                .expect("HTTP read failed");
+
+            let text = String::from_utf8(buf).expect("HTTP response should be UTF-8");
+            assert!(
+                text.starts_with("HTTP/1.1 200 OK\r\n"),
+                "HTTP task {idx} got unexpected status: {text:?}"
+            );
+            assert!(
+                text.ends_with(&path),
+                "HTTP task {idx} expected body ending with {path:?}, got {text:?}"
+            );
+        }));
+    }
+
+    // Spawn 10 concurrent WebSocket connections.
+    let mut ws_tasks = Vec::with_capacity(10);
+    for idx in 0..10usize {
+        ws_tasks.push(tokio::spawn(async move {
+            let url = format!("ws://{addr}/ws");
+            let (mut ws, _) = timeout(TEST_TIMEOUT, connect_async(&url))
+                .await
+                .expect("WS connect timed out")
+                .expect("WS connect failed");
+
+            let expected = format!("storm-msg-{idx}");
+            ws.send(Message::Text(expected.clone()))
+                .await
+                .expect("WS send failed");
+
+            let reply = timeout(TEST_TIMEOUT, ws.next())
+                .await
+                .expect("WS reply timed out")
+                .expect("WS stream ended")
+                .expect("WS frame error");
+            assert_eq!(reply, Message::Text(expected));
+
+            // Keep half the connections open during shutdown to verify active
+            // connections do not block graceful shutdown; close the other half.
+            if idx.is_multiple_of(2) {
+                let _ = ws.close(None).await;
+                None
+            } else {
+                Some(ws)
+            }
+        }));
+    }
+
+    for task in http_tasks {
+        task.await.expect("HTTP task panicked");
+    }
+
+    let mut held_sockets = Vec::new();
+    for task in ws_tasks {
+        if let Some(ws) = task.await.expect("WS task panicked") {
+            held_sockets.push(ws);
+        }
+    }
+
+    let shutdown_start = Instant::now();
+    timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("graceful shutdown must complete within 2s")
+        .expect("graceful shutdown should succeed");
+    assert!(
+        shutdown_start.elapsed() < Duration::from_secs(2),
+        "shutdown took {:?}",
+        shutdown_start.elapsed()
+    );
+
+    drop(held_sockets);
+}
+
+#[tokio::test]
+async fn tls_https_smoke_test() {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique_id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "async_uws_tls_test_{}_{}",
+        std::process::id(),
+        unique_id
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir for TLS certs");
+    let _cleanup_guard = TempDirGuard(temp_dir.clone());
+
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("generate self-signed cert");
+
+    let cert_pem = certified.cert.pem();
+    let key_pem = certified.key_pair.serialize_pem();
+    let cert_der = certified.cert.der().clone();
+
+    let cert_path = temp_dir.join("cert.pem");
+    let key_path = temp_dir.join("key.pem");
+    std::fs::write(&cert_path, &cert_pem).expect("write cert.pem");
+    std::fs::write(&key_path, &key_pem).expect("write key.pem");
+
+    let tls_options = UsSocketContextOptions {
+        key_file_name: Some(key_path.to_string_lossy().into_owned()),
+        cert_file_name: Some(cert_path.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+
+    let handle = ServerHarness::spawn::<true, _>(tls_options, 0, |app| {
+        app.get("/secure", |mut exchange| async move {
+            exchange.status("200 OK").header("x-tls", "verified");
+            let _ = exchange
+                .respond(Some(b"hello-over-tls".to_vec()), true)
+                .await;
+        });
+    })
+    .await
+    .expect("TLS server spawn should succeed");
+
+    let mut root_store = RootCertStore::empty();
+    root_store
+        .add(cert_der)
+        .expect("adding self-signed cert to RootCertStore should succeed");
+
+    let client_config = ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("default TLS protocol versions should be valid")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
+
+    let connector = TlsConnector::from(Arc::new(client_config));
+
+    let tcp = timeout(TEST_TIMEOUT, TcpStream::connect(handle.addr()))
+        .await
+        .expect("TCP connect to TLS server timed out")
+        .expect("TCP connect to TLS server failed");
+
+    let server_name = ServerName::try_from("localhost").expect("valid DNS server name");
+    let mut tls_stream = timeout(TEST_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .expect("TLS handshake timed out")
+        .expect("TLS handshake failed");
+
+    let req = "GET /secure HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    tls_stream.write_all(req.as_bytes()).await.unwrap();
+    tls_stream.flush().await.unwrap();
+
+    let mut response = Vec::new();
+    timeout(TEST_TIMEOUT, tls_stream.read_to_end(&mut response))
+        .await
+        .expect("HTTPS read timed out")
+        .expect("HTTPS read failed");
+
+    let response_text = String::from_utf8(response).expect("HTTPS response should be UTF-8");
+    assert!(
+        response_text.starts_with("HTTP/1.1 200 OK\r\n"),
+        "expected 200 OK over TLS, got: {response_text:?}"
+    );
+    assert!(
+        response_text
+            .to_ascii_lowercase()
+            .contains("x-tls: verified\r\n"),
+        "expected x-tls header, got: {response_text:?}"
+    );
+    assert!(
+        response_text.ends_with("\r\n\r\nhello-over-tls"),
+        "expected HTTPS body, got: {response_text:?}"
+    );
+
+    timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("TLS server shutdown timed out")
+        .expect("TLS server shutdown failed");
+}

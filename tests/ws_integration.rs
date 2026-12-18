@@ -14,6 +14,67 @@ use tokio_tungstenite::tungstenite::Message;
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn disconnected_sessions_release_data_while_server_is_running() {
+    use async_uws::{App, UpgradeDecision};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Session(Arc<AtomicUsize>);
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let released = Arc::new(AtomicUsize::new(0));
+    let counter = released.clone();
+    let server = App::new()
+        .ws_with_config(
+            "/",
+            Default::default(),
+            move |_| {
+                let session = Session(counter.clone());
+                async move { UpgradeDecision::accept().data(session) }
+            },
+            |mut ws| async move {
+                assert!(ws.connection_data::<Session>().is_some());
+                while ws.recv().await.is_some() {}
+                Ok(())
+            },
+        )
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("ws://{}/", server.local_addr());
+    timeout(TEST_TIMEOUT, async {
+        for expected in 1..=48 {
+            let (mut client, _) = connect_async(&url).await.unwrap();
+            client.send(Message::Binary(vec![1; 1024])).await.unwrap();
+            if expected % 2 == 0 {
+                client.close(None).await.unwrap();
+                client.next().await.unwrap().unwrap();
+            }
+            drop(client);
+            loop {
+                let stats = server.stats();
+                if stats.active_connections == 0
+                    && stats.active_ws_handlers == 0
+                    && stats.reserved_queue_bytes == 0
+                    && released.load(Ordering::SeqCst) == expected
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.stats().closed_websockets, 48);
+    server.shutdown().await.unwrap();
+    assert_eq!(Arc::strong_count(&released), 1);
+}
+
+#[tokio::test]
 async fn connection_budget_counts_idle_and_upgraded_peers() {
     let server = async_uws::App::new()
         .server_config(async_uws::ServerConfig {

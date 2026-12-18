@@ -143,6 +143,9 @@ impl ServerHarness {
                     addr,
                     Some(move |listen_socket: Option<ListenSocket>| {
                         if let Some(listen_socket) = listen_socket {
+                            // Even an immediately closed listener needs one loop pass:
+                            // uSockets frees closed polls in its post-iteration callback.
+                            should_run_cb.set(true);
                             if let Some(bound_port) = listen_socket.local_port() {
                                 let listen_token = LoopHandleStore::insert(listen_socket);
                                 let ready = ServerHandle::<SSL> {
@@ -156,7 +159,7 @@ impl ServerHarness {
                                 // The value in the channel owns shutdown, even before the
                                 // receiving future polls again. On failed delivery, close inline.
                                 match startup_tx.send(Ok(ready)) {
-                                    Ok(()) => should_run_cb.set(true),
+                                    Ok(()) => {}
                                     Err(Ok(mut handle)) => {
                                         handle.shutdown_sent = true;
                                         if let Some(ls) = LoopHandleStore::remove(listen_token) {

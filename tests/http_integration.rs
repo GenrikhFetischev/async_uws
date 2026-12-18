@@ -202,6 +202,49 @@ async fn http_post_content_length_and_chunked_body() {
 }
 
 #[tokio::test]
+async fn http_put_headers_and_body_echo() {
+    let handle = ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, |app| {
+        app.put("/resource", |mut exchange| async move {
+            let tag = exchange
+                .request()
+                .get_header("x-put-tag")
+                .unwrap_or("")
+                .to_string();
+            let body = exchange
+                .read_body()
+                .await
+                .expect("read_body should succeed")
+                .unwrap_or_default();
+            exchange.status("200 OK").header("x-put-echo", tag);
+            exchange
+                .respond(Some(body), true)
+                .await
+                .expect("respond should succeed");
+        });
+    })
+    .await
+    .expect("server spawn should succeed");
+
+    let put_payload = b"updated-resource-payload-\x00\x7f\xff";
+    let mut put_req = format!(
+        "PUT /resource HTTP/1.1\r\nHost: localhost\r\nX-Put-Tag: rev-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        put_payload.len()
+    )
+    .into_bytes();
+    put_req.extend_from_slice(put_payload);
+
+    let res = send_raw_http(handle.local_addr(), &put_req).await;
+    assert_eq!(res.status_line, "HTTP/1.1 200 OK");
+    assert_eq!(res.header("x-put-echo"), Some("rev-42"));
+    assert_eq!(res.body, put_payload);
+
+    timeout(TEST_TIMEOUT, handle.shutdown())
+        .await
+        .expect("shutdown timed out")
+        .expect("shutdown failed");
+}
+
+#[tokio::test]
 async fn http_max_body_size_rejects_oversized_payload() {
     let (err_tx, err_rx) = oneshot::channel::<HttpError>();
     let err_tx = Arc::new(Mutex::new(Some(err_tx)));

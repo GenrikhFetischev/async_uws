@@ -8,12 +8,13 @@ use async_uws::{ServerHarness, WsMessage, WsRouteSettings};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{oneshot, Mutex};
 use tokio::time::timeout;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{client_async, connect_async};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -141,12 +142,12 @@ async fn concurrent_http_and_ws_storm_then_graceful_shutdown() {
     }
 
     let shutdown_start = Instant::now();
-    timeout(Duration::from_secs(2), handle.shutdown())
+    timeout(Duration::from_secs(1), handle.shutdown())
         .await
-        .expect("graceful shutdown must complete within 2s")
+        .expect("graceful shutdown must complete within 1s")
         .expect("graceful shutdown should succeed");
     assert!(
-        shutdown_start.elapsed() < Duration::from_secs(2),
+        shutdown_start.elapsed() < Duration::from_secs(1),
         "shutdown took {:?}",
         shutdown_start.elapsed()
     );
@@ -154,8 +155,13 @@ async fn concurrent_http_and_ws_storm_then_graceful_shutdown() {
     drop(held_sockets);
 }
 
-#[tokio::test]
-async fn tls_https_smoke_test() {
+struct EphemeralTlsFixture {
+    _cleanup_guard: TempDirGuard,
+    server_options: UsSocketContextOptions,
+    client_connector: TlsConnector,
+}
+
+fn create_ephemeral_tls_fixture() -> EphemeralTlsFixture {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let unique_id = COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp_dir = std::env::temp_dir().join(format!(
@@ -164,7 +170,7 @@ async fn tls_https_smoke_test() {
         unique_id
     ));
     std::fs::create_dir_all(&temp_dir).expect("create temp dir for TLS certs");
-    let _cleanup_guard = TempDirGuard(temp_dir.clone());
+    let cleanup_guard = TempDirGuard(temp_dir.clone());
 
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
@@ -179,22 +185,11 @@ async fn tls_https_smoke_test() {
     std::fs::write(&cert_path, &cert_pem).expect("write cert.pem");
     std::fs::write(&key_path, &key_pem).expect("write key.pem");
 
-    let tls_options = UsSocketContextOptions {
+    let server_options = UsSocketContextOptions {
         key_file_name: Some(key_path.to_string_lossy().into_owned()),
         cert_file_name: Some(cert_path.to_string_lossy().into_owned()),
         ..Default::default()
     };
-
-    let handle = ServerHarness::spawn::<true, _>(tls_options, 0, |app| {
-        app.get("/secure", |mut exchange| async move {
-            exchange.status("200 OK").header("x-tls", "verified");
-            let _ = exchange
-                .respond(Some(b"hello-over-tls".to_vec()), true)
-                .await;
-        });
-    })
-    .await
-    .expect("TLS server spawn should succeed");
 
     let mut root_store = RootCertStore::empty();
     root_store
@@ -209,15 +204,35 @@ async fn tls_https_smoke_test() {
     .with_root_certificates(root_store)
     .with_no_client_auth();
 
-    let connector = TlsConnector::from(Arc::new(client_config));
+    EphemeralTlsFixture {
+        _cleanup_guard: cleanup_guard,
+        server_options,
+        client_connector: TlsConnector::from(Arc::new(client_config)),
+    }
+}
 
-    let tcp = timeout(TEST_TIMEOUT, TcpStream::connect(handle.addr()))
+#[tokio::test]
+async fn tls_https_smoke_test() {
+    let tls = create_ephemeral_tls_fixture();
+
+    let handle = ServerHarness::spawn::<true, _>(tls.server_options, 0, |app| {
+        app.get("/secure", |mut exchange| async move {
+            exchange.status("200 OK").header("x-tls", "verified");
+            let _ = exchange
+                .respond(Some(b"hello-over-tls".to_vec()), true)
+                .await;
+        });
+    })
+    .await
+    .expect("TLS server spawn should succeed");
+
+    let tcp = timeout(TEST_TIMEOUT, TcpStream::connect(handle.local_addr()))
         .await
         .expect("TCP connect to TLS server timed out")
         .expect("TCP connect to TLS server failed");
 
     let server_name = ServerName::try_from("localhost").expect("valid DNS server name");
-    let mut tls_stream = timeout(TEST_TIMEOUT, connector.connect(server_name, tcp))
+    let mut tls_stream = timeout(TEST_TIMEOUT, tls.client_connector.connect(server_name, tcp))
         .await
         .expect("TLS handshake timed out")
         .expect("TLS handshake failed");
@@ -248,8 +263,104 @@ async fn tls_https_smoke_test() {
         "expected HTTPS body, got: {response_text:?}"
     );
 
-    timeout(Duration::from_secs(2), handle.shutdown())
+    timeout(Duration::from_secs(1), handle.shutdown())
         .await
         .expect("TLS server shutdown timed out")
         .expect("TLS server shutdown failed");
+}
+
+#[tokio::test]
+async fn tls_wss_echo_and_ping_pong() {
+    let tls = create_ephemeral_tls_fixture();
+    let (ping_seen_tx, ping_seen_rx) = oneshot::channel::<Option<Vec<u8>>>();
+    let ping_seen_tx = Arc::new(Mutex::new(Some(ping_seen_tx)));
+
+    let handle = ServerHarness::spawn::<true, _>(tls.server_options, 0, move |app| {
+        app.ws(
+            "/wss",
+            WsRouteSettings::default(),
+            move |mut session| {
+                let ping_seen_tx = Arc::clone(&ping_seen_tx);
+                async move {
+                    while let Some(msg) = session.recv().await {
+                        match msg {
+                            WsMessage::Message(payload, opcode) => {
+                                if session
+                                    .send(WsMessage::Message(payload, opcode))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            WsMessage::Ping(payload) => {
+                                if let Some(tx) = ping_seen_tx.lock().await.take() {
+                                    let _ = tx.send(payload);
+                                }
+                            }
+                            WsMessage::Close(_, _) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            },
+            |upgrade| {
+                let _ = upgrade.default_upgrade();
+            },
+        );
+    })
+    .await
+    .expect("WSS server spawn should succeed");
+
+    let tcp = timeout(TEST_TIMEOUT, TcpStream::connect(handle.local_addr()))
+        .await
+        .expect("TCP connect to WSS server timed out")
+        .expect("TCP connect to WSS server failed");
+
+    let server_name = ServerName::try_from("localhost").expect("valid DNS server name");
+    let tls_stream = timeout(TEST_TIMEOUT, tls.client_connector.connect(server_name, tcp))
+        .await
+        .expect("TLS handshake for WSS timed out")
+        .expect("TLS handshake for WSS failed");
+
+    let url = format!("wss://localhost:{}/wss", handle.port());
+    let (mut ws, _) = timeout(TEST_TIMEOUT, client_async(&url, tls_stream))
+        .await
+        .expect("WSS handshake timed out")
+        .expect("WSS handshake failed");
+
+    // 1. Text echo over TLS
+    ws.send(Message::Text("hello-over-wss".into()))
+        .await
+        .expect("WSS text send should succeed");
+    let echo = timeout(TEST_TIMEOUT, ws.next())
+        .await
+        .expect("WSS text reply timed out")
+        .expect("WSS stream ended")
+        .expect("WSS frame error");
+    assert_eq!(echo, Message::Text("hello-over-wss".into()));
+
+    // 2. SSL Ping / Pong
+    let ping_payload = b"wss-ping-payload".to_vec();
+    ws.send(Message::Ping(ping_payload.clone()))
+        .await
+        .expect("WSS Ping send should succeed");
+    let pong = timeout(TEST_TIMEOUT, ws.next())
+        .await
+        .expect("WSS Pong reply timed out")
+        .expect("WSS stream ended")
+        .expect("WSS frame error");
+    assert_eq!(pong, Message::Pong(ping_payload.clone()));
+
+    let server_ping = timeout(TEST_TIMEOUT, ping_seen_rx)
+        .await
+        .expect("waiting for WSS server ping callback timed out")
+        .expect("WSS server ping channel closed");
+    assert_eq!(server_ping, Some(ping_payload));
+
+    let _ = ws.close(None).await;
+    timeout(Duration::from_secs(1), handle.shutdown())
+        .await
+        .expect("WSS server shutdown timed out")
+        .expect("WSS server shutdown failed");
 }

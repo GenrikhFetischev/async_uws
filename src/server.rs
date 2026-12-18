@@ -1,4 +1,4 @@
-//! Dedicated OS-thread Event Loop runner and graceful shutdown handle.
+//! Dedicated OS-thread Event Loop harness and graceful shutdown handle.
 //!
 //! [`ServerHarness::spawn`] runs a `uWebSockets` Event Loop on a dedicated
 //! `"uws-event-loop"` OS thread so it never blocks a Tokio worker thread,
@@ -219,8 +219,13 @@ impl<const SSL: bool> ServerHandle<SSL> {
     }
 
     /// Returns the local loopback socket address (`127.0.0.1:<port>`) for this server.
-    pub fn addr(&self) -> SocketAddr {
+    pub fn local_addr(&self) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], self.port))
+    }
+
+    /// Alias for [`Self::local_addr`].
+    pub fn addr(&self) -> SocketAddr {
+        self.local_addr()
     }
 
     /// Schedules loop-deferred closure of the listen socket and application,
@@ -285,10 +290,9 @@ mod tests {
 
         let port = handle.port();
         assert!(port > 0, "expected OS-assigned non-zero ephemeral port");
-        assert_eq!(
-            handle.addr(),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
-        );
+        let expected_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        assert_eq!(handle.local_addr(), expected_addr);
+        assert_eq!(handle.addr(), expected_addr);
 
         timeout(Duration::from_secs(1), handle.shutdown())
             .await

@@ -14,15 +14,7 @@ struct SharedData {
 
 #[tokio::main]
 async fn main() {
-    let opts = UsSocketContextOptions {
-        key_file_name: None,
-        cert_file_name: None,
-        passphrase: None,
-        dh_params_file_name: None,
-        ca_file_name: None,
-        ssl_ciphers: None,
-        ssl_prefer_low_memory_usage: None,
-    };
+    let opts = UsSocketContextOptions::default();
 
     let shared_data = SharedData {
         data: "String containing data".to_string(),
@@ -34,7 +26,7 @@ async fn main() {
         let _ = b_stream.recv().await;
         sink.send(()).unwrap();
     });
-    let mut app = App::new(opts, Some(stream));
+    let mut app = App::new(opts, Some(stream)).expect("failed to create app");
     app.data(shared_data);
     app.data(b_sink);
 

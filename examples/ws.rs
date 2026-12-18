@@ -17,15 +17,7 @@ struct SharedData {
 
 #[tokio::main]
 async fn main() {
-    let opts = UsSocketContextOptions {
-        key_file_name: None,
-        cert_file_name: None,
-        passphrase: None,
-        dh_params_file_name: None,
-        ca_file_name: None,
-        ssl_ciphers: None,
-        ssl_prefer_low_memory_usage: None,
-    };
+    let opts = UsSocketContextOptions::default();
 
     let shared_data = SharedData {
         data: "String containing data".to_string(),
@@ -38,7 +30,7 @@ async fn main() {
         sink.send(()).unwrap();
     });
 
-    let mut app = App::new(opts, Some(stream));
+    let mut app = App::new(opts, Some(stream)).expect("failed to create app");
     let compressor: u32 = CompressOptions::SharedCompressor.into();
     let decompressor: u32 = CompressOptions::SharedDecompressor.into();
     let route_settings = WsRouteSettings {

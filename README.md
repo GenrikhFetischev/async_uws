@@ -20,6 +20,14 @@ Default features enable vendored native sources and TLS. For a plain vendored
 build disable defaults and enable `vendored`. Use matching local 0.1.0 crates
 until the release is available.
 
+## Local checks
+
+Check out async_uws, uwebsockets_rs and libuwebsockets-sys in sibling directories.
+Initialize the native submodules in libuwebsockets-sys. Cargo uses relative
+paths to the sibling crates, so local edits are visible immediately.
+Run `cargo test` from this directory or `cargo test --workspace --locked`
+from the parent workspace. Cargo removes the sibling paths when packaging.
+
 ## Usage
 
 Add `async_uws` to your `Cargo.toml`:

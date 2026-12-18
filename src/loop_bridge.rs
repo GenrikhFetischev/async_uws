@@ -29,9 +29,20 @@ use uwebsockets_rs::app::NativeApp;
 use uwebsockets_rs::listen_socket::ListenSocket;
 use uwebsockets_rs::uws_loop::UwsLoop;
 
+/// Admission policy for awaited loop calls. Cleanup always bypasses the limit.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum DispatchPolicy {
+    #[default]
+    Wait,
+    Reject,
+    Timeout(std::time::Duration),
+}
+
 /// Errors returned when dispatching work to the Event Loop via `EventLoopBridge`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopError {
+    Saturated,
+    TimedOut,
     /// The Event Loop has been closed or shut down before the closure could run.
     Closed,
     /// The deferred closure panicked while executing on the Event Loop.
@@ -42,6 +53,8 @@ impl fmt::Display for LoopError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LoopError::Closed => write!(f, "event loop is closed"),
+            LoopError::Saturated => write!(f, "event loop queue full"),
+            LoopError::TimedOut => write!(f, "event loop admission timed out"),
             LoopError::Panicked => write!(f, "deferred closure panicked on the event loop"),
         }
     }
@@ -231,6 +244,7 @@ impl LoopExecutor for TestLoopExecutor {
 /// Bridge for scheduling work from arbitrary Tokio threads onto the owning
 /// Event Loop and awaiting typed results.
 pub(crate) struct EventLoopBridge<E: LoopExecutor = UwsLoopAdapter> {
+    pub(crate) policy: DispatchPolicy,
     pending: Arc<tokio::sync::Semaphore>,
     executor: Arc<E>,
 }
@@ -239,6 +253,7 @@ impl<E: LoopExecutor> Clone for EventLoopBridge<E> {
     fn clone(&self) -> Self {
         Self {
             executor: Arc::clone(&self.executor),
+            policy: self.policy,
             pending: self.pending.clone(),
         }
     }
@@ -264,6 +279,7 @@ impl<E: LoopExecutor> EventLoopBridge<E> {
     pub(crate) fn new(executor: E) -> Self {
         Self {
             executor: Arc::new(executor),
+            policy: DispatchPolicy::Wait,
             pending: Arc::new(tokio::sync::Semaphore::new(4096)),
         }
     }
@@ -273,6 +289,7 @@ impl<E: LoopExecutor> EventLoopBridge<E> {
     pub(crate) fn from_arc(executor: Arc<E>) -> Self {
         Self {
             executor,
+            policy: DispatchPolicy::Wait,
             pending: Arc::new(tokio::sync::Semaphore::new(4096)),
         }
     }
@@ -323,27 +340,44 @@ impl<E: LoopExecutor> EventLoopBridge<E> {
         &self,
         f: impl FnOnce() -> R + Send + 'static,
     ) -> Result<R, LoopError> {
-        self.dispatch_call(f, false).await
+        self.dispatch_call(f, false, self.policy).await
     }
 
     pub(crate) async fn cancellable<R: Send + 'static>(
         &self,
         f: impl FnOnce() -> R + Send + 'static,
     ) -> Result<R, LoopError> {
-        self.dispatch_call(f, true).await
+        self.dispatch_call(f, true, self.policy).await
+    }
+
+    pub(crate) async fn try_call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R, LoopError> {
+        self.dispatch_call(f, true, DispatchPolicy::Reject).await
     }
 
     async fn dispatch_call<R: Send + 'static>(
         &self,
         f: impl FnOnce() -> R + Send + 'static,
         optional: bool,
+        policy: DispatchPolicy,
     ) -> Result<R, LoopError> {
-        let permit = self
-            .pending
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| LoopError::Closed)?;
+        let permits = self.pending.clone();
+        let permit = match policy {
+            DispatchPolicy::Wait => permits
+                .acquire_owned()
+                .await
+                .map_err(|_| LoopError::Closed)?,
+            DispatchPolicy::Reject => permits.try_acquire_owned().map_err(|e| match e {
+                tokio::sync::TryAcquireError::Closed => LoopError::Closed,
+                tokio::sync::TryAcquireError::NoPermits => LoopError::Saturated,
+            })?,
+            DispatchPolicy::Timeout(limit) => tokio::time::timeout(limit, permits.acquire_owned())
+                .await
+                .map_err(|_| LoopError::TimedOut)?
+                .map_err(|_| LoopError::Closed)?,
+        };
         let (tx, rx) = oneshot::channel::<Result<R, LoopError>>();
 
         self.executor.defer(Box::new(move || {
@@ -762,6 +796,23 @@ mod tests {
         };
         assert_eq!(LoopHandleStore::with(b, |v| *v), None);
         assert_eq!(LoopHandleStore::remove(a), Some(1));
+    }
+
+    #[tokio::test]
+    async fn saturated_dispatch_obeys_policy_and_recovers() {
+        let executor = Arc::new(TestLoopExecutor::queued());
+        let mut bridge = EventLoopBridge::from_arc(executor.clone());
+        bridge.set_limit(1);
+        let mut first = Box::pin(bridge.call(|| 1));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert_eq!(bridge.try_call(|| 2).await, Err(LoopError::Saturated));
+        let mut timed = bridge.clone();
+        timed.policy = DispatchPolicy::Timeout(std::time::Duration::from_millis(5));
+        assert_eq!(timed.call(|| 3).await, Err(LoopError::TimedOut));
+        assert_eq!(executor.pending_count(), 1);
+        executor.run_all();
+        assert_eq!(first.await, Ok(1));
+        assert_eq!(bridge.pending.available_permits(), 1);
     }
 
     #[tokio::test]

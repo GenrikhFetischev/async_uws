@@ -28,10 +28,13 @@ pub const DEFAULT_MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
 /// Default bounded channel capacity (in chunks) between the Event Loop
 /// `on_data` callback and [`BodyStream`].
 pub const DEFAULT_BODY_CHANNEL_CAPACITY: usize = 16;
+// Pause threshold plus one LIBUS_RECV_BUFFER_LENGTH read.
+pub(crate) const MAX_BUFFERED_UPLOAD: usize = (256 + 512) * 1024;
 
 /// Typed error for HTTP request/response operations in `async_uws`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
+    Dispatch(LoopError),
     /// The client disconnected / aborted the request before completion.
     Aborted,
     /// A response has already been sent for this exchange.
@@ -56,6 +59,7 @@ pub enum HttpError {
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Dispatch(error) => error.fmt(f),
             HttpError::Aborted => write!(f, "HTTP request was aborted by the client"),
             HttpError::AlreadyResponded => write!(f, "HTTP response has already been sent"),
             HttpError::PayloadTooLarge { limit } => {
@@ -78,6 +82,7 @@ impl std::error::Error for HttpError {}
 impl From<LoopError> for HttpError {
     fn from(err: LoopError) -> Self {
         match err {
+            LoopError::Saturated | LoopError::TimedOut => Self::Dispatch(err),
             LoopError::Closed => HttpError::LoopClosed,
             LoopError::Panicked => HttpError::ResponseWriteFailed,
         }
@@ -126,6 +131,7 @@ pub(crate) trait ResponseOps: Send + Sync + 'static {
 }
 
 struct NativeResponseOps<const SSL: bool> {
+    reservation: Option<Arc<crate::builder::Reservation>>,
     token: LoopToken<HttpResponseStruct<SSL>>,
     is_aborted: Arc<AtomicBool>,
 }
@@ -224,12 +230,18 @@ impl<const SSL: bool> ResponseOps for NativeResponseOps<SSL> {
 
     fn pause(&self) {
         if !self.is_aborted.load(Ordering::Acquire) {
+            if let Some(r) = &self.reservation {
+                r.counters.pauses.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = LoopHandleStore::with(self.token, HttpResponseStruct::pause);
         }
     }
 
     fn resume(&self) {
         if !self.is_aborted.load(Ordering::Acquire) {
+            if let Some(r) = &self.reservation {
+                r.counters.resumes.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = LoopHandleStore::with(self.token, HttpResponseStruct::resume);
         }
     }
@@ -282,6 +294,24 @@ impl BodyIngestorState {
         self.bytes_received = next_total.expect("checked_add succeeded");
 
         if !chunk.is_empty() {
+            if self
+                .buffered
+                .load(Ordering::SeqCst)
+                .saturating_add(chunk.len())
+                > MAX_BUFFERED_UPLOAD
+            {
+                self.terminated = true;
+                let _ = self.response_ops.send_response(
+                    Some("503 Service Unavailable".into()),
+                    Vec::new(),
+                    None,
+                    true,
+                );
+                self.overflow
+                    .push_back(Err(HttpError::Dispatch(LoopError::Saturated)));
+                self.sync_backpressure_and_flush();
+                return;
+            }
             self.buffered.fetch_add(chunk.len(), Ordering::SeqCst);
             let item = Ok(chunk.to_vec());
             if self.overflow.is_empty() {
@@ -560,10 +590,13 @@ impl<const SSL: bool> HttpExchange<SSL, UwsLoopAdapter> {
         data_storage: SharedDataStorage,
         loop_bridge: EventLoopBridge<UwsLoopAdapter>,
         max_body_size: usize,
+        reservation: Option<Arc<crate::builder::Reservation>>,
     ) -> Self {
+        let counters = reservation.as_ref().map(|r| r.counters.clone());
         let is_aborted = Arc::new(AtomicBool::new(false));
         let res_token = LoopHandleStore::insert(native_res);
         let response_ops: Arc<dyn ResponseOps> = Arc::new(NativeResponseOps {
+            reservation,
             token: res_token,
             is_aborted: Arc::clone(&is_aborted),
         });
@@ -585,6 +618,9 @@ impl<const SSL: bool> HttpExchange<SSL, UwsLoopAdapter> {
         let abort_flag = Arc::clone(&is_aborted);
         let _ = LoopHandleStore::with_mut(res_token, |res| {
             res.on_aborted(move || {
+                if let Some(stats) = counters {
+                    stats.aborted.fetch_add(1, Ordering::Relaxed);
+                }
                 abort_flag.store(true, Ordering::Release);
                 cancelled.cancel();
                 let _ = LoopHandleStore::remove(res_token);
@@ -703,6 +739,23 @@ impl<const SSL: bool, E: LoopExecutor> HttpExchange<SSL, E> {
     /// Consumes this exchange and writes the staged status, headers, and
     /// optional response body on the Event Loop thread.
     pub async fn respond(
+        self,
+        body: Option<Vec<u8>>,
+        close_connection: bool,
+    ) -> Result<(), HttpError> {
+        if let Some(bytes) = body.as_ref() {
+            if !close_connection && bytes.len() > 64 * 1024 {
+                let total = bytes.len() as u64;
+                let data = bytes::Bytes::from(body.unwrap());
+                return self
+                    .stream_body(futures_util::stream::iter([data]), Some(total))
+                    .await;
+            }
+        }
+        self.finish(body, close_connection).await
+    }
+
+    async fn finish(
         mut self,
         body: Option<Vec<u8>>,
         close_connection: bool,
@@ -721,9 +774,22 @@ impl<const SSL: bool, E: LoopExecutor> HttpExchange<SSL, E> {
         let result = self
             .loop_bridge
             .call(move || ops.send_response(status, headers, body, close_connection))
-            .await?;
+            .await;
+        if !self.streaming && matches!(result, Err(LoopError::Saturated | LoopError::TimedOut)) {
+            let ops = self.response_ops.clone();
+            self.loop_bridge.defer(move || {
+                let _ = ops.send_response(
+                    Some("503 Service Unavailable".into()),
+                    Vec::new(),
+                    None,
+                    true,
+                );
+            })?;
+        } else if result.is_err() {
+            return result?;
+        }
         self.responded = true;
-        result
+        result?
     }
 
     pub async fn respond_stream<S>(self, stream: S) -> Result<(), HttpError>
@@ -743,7 +809,7 @@ impl<const SSL: bool, E: LoopExecutor> HttpExchange<SSL, E> {
     {
         use futures_util::StreamExt;
         if total == Some(0) {
-            return self.respond(Some(Vec::new()), false).await;
+            return self.finish(Some(Vec::new()), false).await;
         }
         let mut written = 0u64;
         tokio::pin!(stream);
@@ -785,7 +851,7 @@ impl<const SSL: bool, E: LoopExecutor> HttpExchange<SSL, E> {
         if total.is_some() {
             return Err(HttpError::ResponseWriteFailed);
         }
-        self.respond(Some(Vec::new()), false).await
+        self.finish(Some(Vec::new()), false).await
     }
 
     /// Convenience wrapper around [`respond`](Self::respond) for UTF-8 text bodies.
@@ -810,11 +876,7 @@ impl<const SSL: bool, E: LoopExecutor> Drop for HttpExchange<SSL, E> {
             let _ = self.loop_bridge.defer(move || ops.abort_stream());
             return;
         }
-        tracing::warn!(
-            "async_uws: HttpExchange dropped without responding for {} {}; sending 500 Internal Server Error",
-            self.request.method,
-            self.request.url.split('?').next().unwrap_or_default()
-        );
+        tracing::warn!("HTTP exchange dropped without a response");
         let ops = Arc::clone(&self.response_ops);
         let _ = self.loop_bridge.defer(move || {
             let _ = ops.send_response(

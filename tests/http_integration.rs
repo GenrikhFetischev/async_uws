@@ -37,6 +37,58 @@ async fn builder_freezes_shared_data_after_routes() {
 }
 
 #[tokio::test]
+async fn disconnect_drops_stream_producer_and_returns_permits() {
+    struct Probe(tokio::sync::mpsc::Sender<()>);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let _ = self.0.try_send(());
+        }
+    }
+    let (closed, mut dropped) = tokio::sync::mpsc::channel::<()>(1);
+    let server = async_uws::App::new()
+        .get("/", move |_| {
+            use futures_util::StreamExt;
+            let guard = Probe(closed.clone());
+            async move {
+                let tail = futures_util::stream::pending().map(move |item| {
+                    let _ = &guard;
+                    item
+                });
+                async_uws::Body::stream(
+                    futures_util::stream::iter([bytes::Bytes::from_static(b"first")]).chain(tail),
+                )
+            }
+        })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut socket = TcpStream::connect(server.local_addr()).await.unwrap();
+    socket
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut first = [0; 1];
+    timeout(TEST_TIMEOUT, socket.read_exact(&mut first))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(socket);
+    timeout(TEST_TIMEOUT, async {
+        while server.stats().reserved_queue_bytes != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.stats().aborted_requests, 1);
+    assert!(timeout(TEST_TIMEOUT, dropped.recv())
+        .await
+        .unwrap()
+        .is_some());
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn early_response_does_not_wait_for_remaining_upload() {
     let server = async_uws::App::new()
         .post("/", |_| async { "done" })
@@ -123,6 +175,63 @@ async fn sized_stream_retries_a_slow_reader_in_order() {
     for (i, chunk) in wire[offset..].chunks(SIZE).enumerate() {
         assert!(chunk.iter().all(|&b| b == i as u8));
     }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn upload_budget_rejects_before_spawn_and_recovers() {
+    let server = async_uws::App::new()
+        .server_config(async_uws::ServerConfig {
+            max_queue_bytes: 256 * 1024,
+            ..Default::default()
+        })
+        .post("/", |_| async { "unexpected" })
+        .get("/", |_| async { "ok" })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let res = send_raw_http(
+        addr,
+        b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n",
+    )
+    .await;
+    assert!(res.status_line.contains("503"));
+    assert_eq!(server.stats().reserved_queue_bytes, 0);
+    assert_eq!(server.stats().active_http_handlers, 0);
+    assert_eq!(
+        send_raw_http(
+            addr,
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .await
+        .body,
+        b"ok"
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ipv6_loopback_reports_real_bound_address() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        return;
+    }
+    let server = async_uws::App::new()
+        .get("/", |_| async { "v6" })
+        .bind("[::1]:0")
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    assert!(addr.is_ipv6() && addr.ip().is_loopback());
+    assert_eq!(
+        send_raw_http(
+            addr,
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .await
+        .body,
+        b"v6"
+    );
     server.shutdown().await.unwrap();
 }
 

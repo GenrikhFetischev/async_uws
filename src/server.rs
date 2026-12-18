@@ -301,6 +301,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_startup_either_side_of_readiness_drops_app() {
+        use std::{
+            future::Future,
+            sync::Arc,
+            task::{Context, Wake, Waker},
+        };
+        struct Ready(tokio::sync::Notify);
+        impl Wake for Ready {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+        for cancel_early in [true, false] {
+            let (release, gate) = std::sync::mpsc::channel();
+            let (dropped, done) = oneshot::channel::<()>();
+            let signal = Arc::new(Ready(tokio::sync::Notify::new()));
+            let waker = Waker::from(signal.clone());
+            let mut start = Box::pin(ServerHarness::spawn::<false, _>(
+                Default::default(),
+                0,
+                move |app| {
+                    app.get("/", move |_| {
+                        let _keep_alive = &dropped;
+                        async {}
+                    });
+                    gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                },
+            ));
+            assert!(start
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending());
+            if cancel_early {
+                drop(start);
+                release.send(()).unwrap();
+            } else {
+                release.send(()).unwrap();
+                timeout(Duration::from_secs(3), signal.0.notified())
+                    .await
+                    .unwrap();
+                drop(start);
+            }
+            // The route owns the sender until app destruction.
+            assert!(timeout(Duration::from_secs(3), done)
+                .await
+                .unwrap()
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn spawn_ephemeral_port_and_graceful_shutdown() {
         let handle = ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, |_| {})
             .await

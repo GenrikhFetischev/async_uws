@@ -333,11 +333,7 @@ impl<const SSL: bool, E: LoopExecutor> Drop for WsUpgrade<SSL, E> {
         self.consumed = true;
 
         if !self.is_aborted.load(Ordering::Acquire) {
-            tracing::warn!(
-                "async_uws: WsUpgrade dropped without calling upgrade() or reject() for {} {}; sending 500 Internal Server Error",
-                self.request.method,
-                self.request.url.split('?').next().unwrap_or_default()
-            );
+            tracing::warn!("WebSocket upgrade dropped without a decision");
         }
 
         let ops = Arc::clone(&self.upgrade_ops);

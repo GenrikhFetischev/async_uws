@@ -17,6 +17,17 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: async_uws
+      - uses: actions/checkout@v4
+        with:
+          repository: GenrikhFetischev/uwebsockets_rs
+          path: uwebsockets_rs
+      - uses: actions/checkout@v4
+        with:
+          repository: GenrikhFetischev/libuwebsockets-sys
+          path: libuwebsockets-sys
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -37,15 +48,10 @@ jobs:
           brew install pkg-config libuv openssl@3
           echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
       - name: Test and Clippy
-        # Pre-0.1.0: resolve sibling crates from main until 0.1.0 is published to crates.io.
+        working-directory: async_uws
         run: |
-          cargo test \
-            --config 'patch.crates-io.libuwebsockets-sys.git="https://github.com/GenrikhFetischev/libuwebsockets-sys"' \
-            --config 'patch.crates-io.uwebsockets_rs.git="https://github.com/GenrikhFetischev/uwebsockets_rs"'
-          cargo clippy --all-targets \
-            --config 'patch.crates-io.libuwebsockets-sys.git="https://github.com/GenrikhFetischev/libuwebsockets-sys"' \
-            --config 'patch.crates-io.uwebsockets_rs.git="https://github.com/GenrikhFetischev/uwebsockets_rs"' \
-            -- -D warnings
+          cargo test
+          cargo clippy --all-targets -- -D warnings
 
   asan:
     name: AddressSanitizer (ubuntu-latest)
@@ -53,6 +59,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: async_uws
+      - uses: actions/checkout@v4
+        with:
+          repository: GenrikhFetischev/uwebsockets_rs
+          path: uwebsockets_rs
+      - uses: actions/checkout@v4
+        with:
+          repository: GenrikhFetischev/libuwebsockets-sys
+          path: libuwebsockets-sys
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@nightly
       - name: Install Linux prerequisites
         run: |
@@ -67,7 +84,7 @@ jobs:
       - name: Run tests under AddressSanitizer
         env:
           RUSTFLAGS: "-Z sanitizer=address"
-        run: |
-          cargo test --target x86_64-unknown-linux-gnu \
-            --config 'patch.crates-io.libuwebsockets-sys.git="https://github.com/GenrikhFetischev/libuwebsockets-sys"' \
-            --config 'patch.crates-io.uwebsockets_rs.git="https://github.com/GenrikhFetischev/uwebsockets_rs"'
+          CFLAGS_x86_64_unknown_linux_gnu: -fsanitize=address
+          CXXFLAGS_x86_64_unknown_linux_gnu: -fsanitize=address
+        working-directory: async_uws
+        run: cargo test --target x86_64-unknown-linux-gnu

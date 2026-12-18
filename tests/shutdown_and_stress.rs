@@ -226,6 +226,50 @@ fn create_ephemeral_tls_fixture() -> EphemeralTlsFixture {
 
 #[cfg(feature = "tls")]
 #[tokio::test]
+async fn same_handler_serves_plain_and_tls() {
+    async fn handler(_: async_uws::Request) -> &'static str {
+        "same"
+    }
+    async fn check(mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut data = Vec::new();
+        timeout(TEST_TIMEOUT, stream.read_to_end(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(data.ends_with(b"\r\n\r\nsame"));
+    }
+    let plain = async_uws::App::new()
+        .get("/", handler)
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    check(TcpStream::connect(plain.local_addr()).await.unwrap()).await;
+    plain.shutdown().await.unwrap();
+
+    let tls = create_ephemeral_tls_fixture();
+    let secure = async_uws::App::new()
+        .get("/", handler)
+        .tls(tls.server_options)
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let socket = TcpStream::connect(secure.local_addr()).await.unwrap();
+    check(
+        tls.client_connector
+            .connect(ServerName::try_from("localhost").unwrap(), socket)
+            .await
+            .unwrap(),
+    )
+    .await;
+    secure.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
 async fn tls_https_smoke_test() {
     let tls = create_ephemeral_tls_fixture();
 

@@ -25,7 +25,7 @@ pub struct AppStruct<const SSL: bool> {
     global_data_storage: Option<SharedDataStorage>,
     pub(crate) runtime: Option<Arc<crate::builder::Runtime>>,
     pub(crate) loop_bridge: EventLoopBridge,
-    native_app: Application<SSL>,
+    pub(crate) native_app: Application<SSL>,
     shutdown_stream: Option<Receiver<()>>,
     max_body_size: usize,
 }
@@ -185,8 +185,9 @@ where
             res.end(None, true);
             return;
         }
+        let async_http_request = HttpRequest::from(&mut req);
         let admission = if let Some(rt) = &runtime {
-            let Some(permit) = rt.admit_http() else {
+            let Some(permit) = rt.admit_http(async_http_request.expects_body()) else {
                 res.write_status("503 Service Unavailable");
                 res.end(None, true);
                 return;
@@ -195,13 +196,13 @@ where
         } else {
             None
         };
-        let async_http_request = HttpRequest::from(&mut req);
         let exchange = HttpExchange::from_native(
             res,
             async_http_request,
             data_storage,
             loop_bridge,
             max_body_size,
+            admission.as_ref().map(|(r, _)| r.clone()),
         );
 
         tokio::spawn(async move {

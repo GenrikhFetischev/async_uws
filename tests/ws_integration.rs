@@ -14,6 +14,146 @@ use tokio_tungstenite::tungstenite::Message;
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn connection_budget_counts_idle_and_upgraded_peers() {
+    let server = async_uws::App::new()
+        .server_config(async_uws::ServerConfig {
+            max_connections: 1,
+            ..Default::default()
+        })
+        .ws("/", |mut ws| async move {
+            while ws.recv().await.is_some() {}
+            Ok(())
+        })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let idle = TcpStream::connect(addr).await.unwrap();
+    let observed = &server;
+    let wait = |n| async move {
+        timeout(TEST_TIMEOUT, async {
+            while observed.stats().active_connections != n {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    wait(1).await;
+    let url = format!("ws://{addr}/");
+    assert!(timeout(TEST_TIMEOUT, connect_async(&url))
+        .await
+        .unwrap()
+        .is_err());
+    assert_eq!(server.stats().rejected_connections, 1);
+    drop(idle);
+    wait(0).await;
+    let (ws, _) = connect_async(&url).await.unwrap();
+    assert_eq!(server.stats().active_connections, 1);
+    assert!(timeout(TEST_TIMEOUT, connect_async(&url))
+        .await
+        .unwrap()
+        .is_err());
+    drop(ws);
+    wait(0).await;
+    assert_eq!(server.stats().rejected_connections, 2);
+    assert_eq!(server.stats().closed_websockets, 1);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_after_first_fragment_closes_connection() {
+    let server = async_uws::App::new()
+        .ws("/", |ws| async move {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tx.send(bytes::Bytes::from_static(b"unfinished"))
+                .await
+                .unwrap();
+            let sending = ws.send_stream(rx);
+            tokio::pin!(sending);
+            tokio::select! {
+                _ = &mut sending => panic!("producer is still open"),
+                _ = tx.reserve() => {}
+            }
+            // Keep polling until the first fragment reaches the loop.
+            assert!(timeout(Duration::from_millis(100), &mut sending)
+                .await
+                .is_err());
+            Ok(())
+        })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let (mut client, _) = connect_async(format!("ws://{}/", server.local_addr()))
+        .await
+        .unwrap();
+    let frame = timeout(TEST_TIMEOUT, client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame, Message::Close(Some(reason)) if u16::from(reason.code)==1011));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stream_cancel_before_first_chunk_keeps_connection_usable() {
+    let server = async_uws::App::new()
+        .ws("/", |ws| async move {
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            assert!(timeout(Duration::from_millis(15), ws.send_stream(rx))
+                .await
+                .is_err());
+            ws.send(async_uws::Message::Text("ready".to_owned())).await
+        })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let (mut client, _) = connect_async(format!("ws://{}/", server.local_addr()))
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(TEST_TIMEOUT, client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Message::Text("ready".into())
+    );
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn upgrade_timeout_returns_504_and_releases_capacity() {
+    let server = async_uws::App::new()
+        .server_config(async_uws::ServerConfig {
+            upgrade_timeout: Duration::from_millis(25),
+            ..Default::default()
+        })
+        .ws_with_config(
+            "/",
+            Default::default(),
+            |_| std::future::pending(),
+            |_| async { Ok(()) },
+        )
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let result = timeout(
+        TEST_TIMEOUT,
+        connect_async(format!("ws://{}/", server.local_addr())),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 504)
+    );
+    assert_eq!(server.stats().reserved_queue_bytes, 0);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn disconnect_releases_idle_stream_producer() {
     let (done, mut completed) = tokio::sync::mpsc::channel(1);
     let server = async_uws::App::new()

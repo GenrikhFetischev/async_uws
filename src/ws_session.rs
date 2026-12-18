@@ -44,10 +44,13 @@ pub const DEFAULT_WS_INBOUND_CAPACITY: usize = 256;
 /// Typed error for WebSocket session operations in `async_uws`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WsError {
+    Dispatch(LoopError),
     /// The WebSocket connection is closed (or closed while awaiting drain).
     Closed,
     /// A single message or outbound send exceeded the configured backpressure limit.
-    BackpressureLimit { limit: usize },
+    BackpressureLimit {
+        limit: usize,
+    },
     /// A fragmentation request specified `chunk_size == 0`.
     InvalidChunkSize,
     /// A text frame payload contained invalid UTF-8.
@@ -63,6 +66,7 @@ pub enum WsError {
 impl fmt::Display for WsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Dispatch(error) => error.fmt(f),
             WsError::Closed => write!(f, "WebSocket connection is closed"),
             WsError::BackpressureLimit { limit } => {
                 write!(f, "WebSocket backpressure limit of {limit} bytes exceeded")
@@ -81,6 +85,7 @@ impl std::error::Error for WsError {}
 impl From<LoopError> for WsError {
     fn from(err: LoopError) -> Self {
         match err {
+            LoopError::Saturated | LoopError::TimedOut => Self::Dispatch(err),
             LoopError::Closed => WsError::LoopClosed,
             LoopError::Panicked => WsError::SendFailed("event loop callback panicked".to_string()),
         }
@@ -768,13 +773,13 @@ impl<const SSL: bool, E: LoopExecutor> WsSender<SSL, E> {
             (message, _) => message,
         };
         let (frames, total_bytes) = build_outbound_frames(message, compress, fin)?;
-        self.dispatch(frames, total_bytes, wait).await
+        self.dispatch(frames, total_bytes, wait, None).await
     }
 
     /// Wait for both the Rust FIFO and native buffer to empty.
     pub async fn flush(&self) -> Result<(), WsError> {
         let _admission = self.admission.lock().await;
-        self.dispatch(VecDeque::new(), 0, true).await
+        self.dispatch(VecDeque::new(), 0, true, None).await
     }
 
     /// One loop round trip, without waiting for capacity.
@@ -801,7 +806,8 @@ impl<const SSL: bool, E: LoopExecutor> WsSender<SSL, E> {
         let _admission = self.admission.lock().await;
         let mut guard = StreamGuard {
             sender: self,
-            started: false,
+            incomplete: Arc::default(),
+            finished: false,
         };
         loop {
             let notification = self.drain_notify.notified();
@@ -822,30 +828,37 @@ impl<const SSL: bool, E: LoopExecutor> WsSender<SSL, E> {
                     limit: self.max_backpressure,
                 });
             }
-            let opcode = if guard.started {
+            let opcode = if guard.incomplete.load(Ordering::Acquire) {
                 Opcode::Continuation
             } else {
                 Opcode::Binary
             };
             let len = chunk.len();
             let frame = OutboundFrame {
-                payload: chunk,
+                payload: bytes::Bytes::copy_from_slice(&chunk),
                 split: None,
                 opcode,
                 compress: false,
                 fin: false,
             };
-            guard.started = true;
-            self.dispatch(VecDeque::from([frame]), len, true).await?;
+            self.dispatch(
+                VecDeque::from([frame]),
+                len,
+                true,
+                Some((&guard.incomplete, true)),
+            )
+            .await?;
         }
-        let opcode = if guard.started {
+        let opcode = if guard.incomplete.load(Ordering::Acquire) {
             Opcode::Continuation
         } else {
             Opcode::Binary
         };
-        self.send_inner(WsMessage::Message(Vec::new(), opcode), false, true, true)
+        let (frames, len) =
+            build_outbound_frames(WsMessage::Message(Vec::new(), opcode), false, true)?;
+        self.dispatch(frames, len, true, Some((&guard.incomplete, false)))
             .await?;
-        guard.started = false;
+        guard.finished = true;
         Ok(())
     }
 
@@ -854,6 +867,7 @@ impl<const SSL: bool, E: LoopExecutor> WsSender<SSL, E> {
         mut frames: VecDeque<OutboundFrame>,
         total_bytes: usize,
         wait: bool,
+        stream: Option<(&Arc<AtomicBool>, bool)>,
     ) -> Result<(), WsError> {
         loop {
             if !self.is_open() {
@@ -867,10 +881,21 @@ impl<const SSL: bool, E: LoopExecutor> WsSender<SSL, E> {
             notified.as_mut().enable();
 
             let ops = Arc::clone(&self.ops);
-            let outcome = self
-                .loop_bridge
-                .cancellable(move || ops.try_enqueue_and_flush(frames, total_bytes))
-                .await??;
+            let transition = stream.map(|(flag, next)| (flag.clone(), next));
+            let enqueue = move || {
+                let outcome = ops.try_enqueue_and_flush(frames, total_bytes);
+                if matches!(outcome, Ok(TryEnqueueResult::Sent)) {
+                    if let Some((flag, next)) = transition {
+                        flag.store(next, Ordering::Release);
+                    }
+                }
+                outcome
+            };
+            let outcome = if wait {
+                self.loop_bridge.cancellable(enqueue).await
+            } else {
+                self.loop_bridge.try_call(enqueue).await
+            }??;
 
             match outcome {
                 TryEnqueueResult::Sent => return Ok(()),
@@ -911,14 +936,20 @@ impl<const SSL: bool, E: LoopExecutor> WsSender<SSL, E> {
 
 struct StreamGuard<'a, const SSL: bool, E: LoopExecutor> {
     sender: &'a WsSender<SSL, E>,
-    started: bool,
+    incomplete: Arc<AtomicBool>,
+    finished: bool,
 }
 impl<const SSL: bool, E: LoopExecutor> Drop for StreamGuard<'_, SSL, E> {
     fn drop(&mut self) {
-        if self.started {
+        if !self.finished {
+            // Check on the loop, after any in-flight admission and before
+            // subsequent messages. A cancelled waiter may never have sent data.
+            let incomplete = self.incomplete.clone();
             let ops = self.sender.ops.clone();
             let _ = self.sender.loop_bridge.defer(move || {
-                let _ = ops.close_socket(1011, None);
+                if incomplete.load(Ordering::Acquire) {
+                    let _ = ops.close_socket(1011, None);
+                }
             });
         }
     }
@@ -1133,7 +1164,8 @@ where
         open: Some(Box::new(
             move |ws: &mut WebSocketStruct<SSL, WsLoopState<SSL>>| {
                 let admission = if let Some(rt) = &runtime {
-                    let Some(permit) = rt.admit_ws(inbound_limit.saturating_add(max_backpressure))
+                    let Some(permit) = rt
+                        .admit_ws(inbound_limit.saturating_add(max_backpressure.saturating_mul(2)))
                     else {
                         ws.end(1013, Some("Server busy"));
                         return;
@@ -1253,7 +1285,16 @@ fn on_pong<const SSL: bool>(
 }
 
 fn on_drain<const SSL: bool>(ws: &mut WebSocketStruct<SSL, WsLoopState<SSL>>) {
-    let Some(outbound) = ws.with_user_data(|s| Rc::clone(&s.outbound)).ok().flatten() else {
+    let Some(outbound) = ws
+        .with_user_data(|s| {
+            if let Some(r) = &s.reservation {
+                r.counters.drains.fetch_add(1, Ordering::Relaxed);
+            }
+            Rc::clone(&s.outbound)
+        })
+        .ok()
+        .flatten()
+    else {
         return;
     };
     let mut transport = NativeSocketTransport(ws);
@@ -1269,6 +1310,9 @@ fn on_close<const SSL: bool>(
     reason: Option<&str>,
 ) {
     let _ = ws.with_user_data_mut(|state| {
+        if let Some(r) = &state.reservation {
+            r.counters.closed.fetch_add(1, Ordering::Relaxed);
+        }
         state.is_open.store(false, Ordering::Release);
         // Native send can synchronously close while flush owns the queue.
         // The outstanding Rc drops its buffers when that send returns.
@@ -2144,6 +2188,24 @@ mod tests {
         }
 
         assert_eq!(sender_task.await.unwrap(), Err(WsError::Closed));
+    }
+
+    #[tokio::test]
+    async fn cancel_queued_stream_before_admission_does_not_close() {
+        let executor = Arc::new(TestLoopExecutor::queued());
+        let fixture = make_session_fixture(executor.clone(), 16, 8, FakeSocketTransport::new());
+        let (sender, _) = fixture.session.split();
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(bytes::Bytes::from_static(b"queued")).await.unwrap();
+        let mut future = Box::pin(sender.send_stream(rx));
+        assert!(futures_util::poll!(&mut future).is_pending());
+        assert_eq!(executor.pending_count(), 1);
+        drop(future);
+        executor.run_all();
+        assert!(sender.is_open());
+        let state = fixture.state.lock().unwrap();
+        assert!(state.1.sent.is_empty());
+        assert_eq!(state.1.ended, None);
     }
 
     #[tokio::test]

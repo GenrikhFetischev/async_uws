@@ -1,4 +1,5 @@
 //! Configuration-only application builder. Native state is created at bind time.
+pub use crate::loop_bridge::DispatchPolicy;
 use crate::{
     app::AppStruct,
     data_storage::{DataStorage, SharedDataStorage},
@@ -326,6 +327,9 @@ impl App {
     ) {
         app.data_storage = Some(self.data);
         app.runtime = Some(runtime.clone());
+        app.native_app
+            .limit_connections(runtime.config.max_connections, runtime.connections.clone());
+        app.loop_bridge.policy = runtime.config.dispatch_policy;
         app.loop_bridge
             .set_limit(runtime.config.max_pending_dispatches);
         app.max_body_size(self.http.max_body_size);
@@ -430,18 +434,18 @@ impl App {
                             };
                             let rt=auth_rt.clone();
                             let disconnected=upgrade.disconnect.clone();
-                            let Some(admission)=rt.admit_http() else {
+                            let Some(admission)=rt.admit_http(false) else {
                                 let _=upgrade.reject("503 Service Unavailable",None);
                                 return;
                             };
                             tokio::spawn(async move {
-                                let _admission=admission;
                                 let decision=tokio::select!{
                                     _=disconnected.cancelled()=>return,
                                     _=rt.drain.cancelled()=>UpgradeDecision::Reject(http::StatusCode::SERVICE_UNAVAILABLE),
                                     outcome=tokio::time::timeout(rt.config.upgrade_timeout,authorize(upgrade.request().clone()))=>
                                         outcome.unwrap_or(UpgradeDecision::Reject(http::StatusCode::GATEWAY_TIMEOUT)),
                                 };
+                                drop(admission);
                                 match decision {
                                     UpgradeDecision::Accept(data)=>{let _=upgrade.accept_with(Some(Arc::new(data)));},
                                     UpgradeDecision::Reject(status)=>{let _=upgrade.reject(status.to_string(),None);}
@@ -580,8 +584,10 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
+    pub max_connections: usize,
     pub max_http_handlers: usize,
     pub max_pending_dispatches: usize,
+    pub dispatch_policy: DispatchPolicy,
     /// Combined reservations for active HTTP body channels and socket queues.
     pub max_queue_bytes: usize,
     pub max_ws_handlers: usize,
@@ -591,8 +597,10 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            max_connections: 8192,
             max_http_handlers: 1024,
             max_pending_dispatches: 4096,
+            dispatch_policy: DispatchPolicy::Wait,
             max_queue_bytes: 512 * 1024 * 1024,
             max_ws_handlers: 4096,
             shutdown_timeout: Duration::from_secs(5),
@@ -602,13 +610,30 @@ impl Default for ServerConfig {
 }
 #[derive(Clone, Debug)]
 pub struct ServerStats {
+    pub active_connections: usize,
+    pub rejected_connections: usize,
     pub active_http_handlers: usize,
     pub active_ws_handlers: usize,
     pub rejected_requests: u64,
     pub reserved_queue_bytes: usize,
+    pub body_pauses: u64,
+    pub body_resumes: u64,
+    pub aborted_requests: u64,
+    pub ws_drains: u64,
+    pub closed_websockets: u64,
+}
+#[derive(Default)]
+pub(crate) struct Counters {
+    pub pauses: AtomicU64,
+    pub resumes: AtomicU64,
+    pub aborted: AtomicU64,
+    pub drains: AtomicU64,
+    pub closed: AtomicU64,
 }
 pub(crate) struct Runtime {
+    counters: Arc<Counters>,
     config: ServerConfig,
+    connections: Arc<uwebsockets_rs::app::ConnectionStats>,
     http: Arc<Semaphore>,
     sockets: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
@@ -618,6 +643,7 @@ pub(crate) struct Runtime {
     tasks: TaskTracker,
 }
 pub(crate) struct Reservation {
+    pub counters: Arc<Counters>,
     _slot: tokio::sync::OwnedSemaphorePermit,
     _bytes: tokio::sync::OwnedSemaphorePermit,
 }
@@ -641,6 +667,7 @@ impl Runtime {
                 .ok()?;
             Some((
                 Arc::new(Reservation {
+                    counters: self.counters.clone(),
                     _slot: slot,
                     _bytes: bytes,
                 }),
@@ -658,12 +685,21 @@ impl Runtime {
         self.admit(&self.sockets, bytes)
     }
 
-    pub(crate) fn admit_http(&self) -> Option<Admission> {
-        self.admit(&self.http, 256 * 1024)
+    pub(crate) fn admit_http(&self, upload: bool) -> Option<Admission> {
+        // Reserve room for one final native read after the pause threshold.
+        self.admit(
+            &self.http,
+            if upload {
+                crate::http_exchange::MAX_BUFFERED_UPLOAD + 64 * 1024
+            } else {
+                256 * 1024
+            },
+        )
     }
 
     fn new(config: ServerConfig) -> Result<Arc<Self>, ServerError> {
         if [
+            config.max_connections,
             config.max_http_handlers,
             config.max_ws_handlers,
             config.max_pending_dispatches,
@@ -677,6 +713,8 @@ impl Runtime {
             ));
         }
         Ok(Arc::new(Self {
+            connections: Default::default(),
+            counters: Default::default(),
             http: Arc::new(Semaphore::new(config.max_http_handlers)),
             sockets: Arc::new(Semaphore::new(config.max_ws_handlers)),
             bytes: Arc::new(Semaphore::new(config.max_queue_bytes)),
@@ -702,6 +740,13 @@ impl Server {
     pub fn stats(&self) -> ServerStats {
         let rt = &self.runtime;
         ServerStats {
+            body_pauses: rt.counters.pauses.load(Ordering::Relaxed),
+            body_resumes: rt.counters.resumes.load(Ordering::Relaxed),
+            aborted_requests: rt.counters.aborted.load(Ordering::Relaxed),
+            ws_drains: rt.counters.drains.load(Ordering::Relaxed),
+            closed_websockets: rt.counters.closed.load(Ordering::Relaxed),
+            active_connections: rt.connections.active(),
+            rejected_connections: rt.connections.rejected(),
             active_http_handlers: rt.config.max_http_handlers - rt.http.available_permits(),
             active_ws_handlers: rt.config.max_ws_handlers - rt.sockets.available_permits(),
             rejected_requests: rt.rejected.load(Ordering::Relaxed),

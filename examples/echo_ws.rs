@@ -7,17 +7,9 @@ use async_uws::{WebSocketSession, WsMessage, WsRouteSettings};
 
 #[tokio::main]
 async fn main() {
-    let opts = UsSocketContextOptions {
-        key_file_name: None,
-        cert_file_name: None,
-        passphrase: None,
-        dh_params_file_name: None,
-        ca_file_name: None,
-        ssl_ciphers: None,
-        ssl_prefer_low_memory_usage: None,
-    };
+    let opts = UsSocketContextOptions::default();
 
-    let mut app = App::new(opts, None);
+    let mut app = App::new(opts, None).expect("failed to create app");
     let compressor: u32 = CompressOptions::SharedCompressor.into();
     let decompressor: u32 = CompressOptions::SharedDecompressor.into();
     let route_settings = WsRouteSettings {
@@ -35,7 +27,7 @@ async fn main() {
     app.ws("/", route_settings, handler_ws, |upgrade| {
         let _ = upgrade.default_upgrade();
     })
-    .listen(9001, None::<fn(ListenSocket)>)
+    .listen(9001, None::<fn(Option<ListenSocket>)>)
     .run();
     println!("Server exiting");
 }

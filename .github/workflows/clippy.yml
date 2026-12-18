@@ -3,16 +3,25 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 1'
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Install native prerequisites
+      - name: Install Linux prerequisites
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -22,6 +31,11 @@ jobs:
             libuv1-dev \
             pkg-config \
             zlib1g-dev
+      - name: Install macOS prerequisites
+        if: runner.os == 'macOS'
+        run: |
+          brew install pkg-config libuv openssl@3
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
       - name: Test and Clippy
         # Pre-0.1.0: resolve sibling crates from main until 0.1.0 is published to crates.io.
         run: |
@@ -32,3 +46,28 @@ jobs:
             --config 'patch.crates-io.libuwebsockets-sys.git="https://github.com/GenrikhFetischev/libuwebsockets-sys"' \
             --config 'patch.crates-io.uwebsockets_rs.git="https://github.com/GenrikhFetischev/uwebsockets_rs"' \
             -- -D warnings
+
+  asan:
+    name: AddressSanitizer (ubuntu-latest)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install Linux prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            libclang-dev \
+            libssl-dev \
+            libuv1-dev \
+            pkg-config \
+            zlib1g-dev
+      - name: Run tests under AddressSanitizer
+        env:
+          RUSTFLAGS: "-Z sanitizer=address"
+        run: |
+          cargo test \
+            --config 'patch.crates-io.libuwebsockets-sys.git="https://github.com/GenrikhFetischev/libuwebsockets-sys"' \
+            --config 'patch.crates-io.uwebsockets_rs.git="https://github.com/GenrikhFetischev/uwebsockets_rs"'

@@ -1,0 +1,402 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_uws::uwebsockets_rs::{Opcode, UsSocketContextOptions};
+use async_uws::{ServerHarness, WsMessage, WsRouteSettings};
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{oneshot, Mutex};
+use tokio::time::timeout;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn ws_text_and_binary_echo() {
+    let handle = ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, |app| {
+        app.ws(
+            "/echo",
+            WsRouteSettings::default(),
+            |mut session| async move {
+                while let Some(msg) = session.recv().await {
+                    match msg {
+                        WsMessage::Message(payload, opcode) => {
+                            if session
+                                .send(WsMessage::Message(payload, opcode))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        WsMessage::Close(_, _) => break,
+                        _ => {}
+                    }
+                }
+            },
+            |upgrade| {
+                let _ = upgrade.default_upgrade();
+            },
+        );
+    })
+    .await
+    .expect("server spawn should succeed");
+
+    let url = format!("ws://{}/echo", handle.addr());
+    let (mut ws, _) = timeout(TEST_TIMEOUT, connect_async(&url))
+        .await
+        .expect("WS connect timed out")
+        .expect("WS connect failed");
+
+    // 1. Text frame echo
+    ws.send(Message::Text("hello async_uws".into()))
+        .await
+        .expect("sending text should succeed");
+    let text_reply = timeout(TEST_TIMEOUT, ws.next())
+        .await
+        .expect("text reply timed out")
+        .expect("WS stream ended")
+        .expect("WS frame error");
+    assert_eq!(text_reply, Message::Text("hello async_uws".into()));
+
+    // 2. Arbitrary non-UTF-8 binary frame echo
+    let binary_payload = vec![0xFF, 0x00, 0x80, 0xFE];
+    ws.send(Message::Binary(binary_payload.clone()))
+        .await
+        .expect("sending binary should succeed");
+    let bin_reply = timeout(TEST_TIMEOUT, ws.next())
+        .await
+        .expect("binary reply timed out")
+        .expect("WS stream ended")
+        .expect("WS frame error");
+    assert_eq!(bin_reply, Message::Binary(binary_payload));
+
+    let _ = ws.close(None).await;
+    timeout(TEST_TIMEOUT, handle.shutdown())
+        .await
+        .expect("shutdown timed out")
+        .expect("shutdown failed");
+}
+
+#[tokio::test]
+async fn ws_fragmented_utf8_and_binary_roundtrip() {
+    let utf8_text = "🦀🚀✨日本語テスト-emoji-👨‍👩‍👧‍👦-end".to_string();
+    let binary_data: Vec<u8> = [0xFFu8, 0x00, 0x80, 0xFE, 0xC0, 0xAF]
+        .iter()
+        .copied()
+        .cycle()
+        .take(95)
+        .collect();
+
+    let utf8_srv = utf8_text.clone();
+    let bin_srv = binary_data.clone();
+
+    let handle =
+        ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, move |app| {
+            app.ws(
+                "/frag",
+                WsRouteSettings::default(),
+                move |session| {
+                    let utf8_srv = utf8_srv.clone();
+                    let bin_srv = bin_srv.clone();
+                    async move {
+                        // chunk_size = 3 is intentionally smaller than 4-byte emoji codepoints
+                        // to exercise UTF-8 char-boundary fragmentation.
+                        session
+                            .send(WsMessage::Fragmented(
+                                utf8_srv.into_bytes(),
+                                Opcode::Text,
+                                3,
+                            ))
+                            .await
+                            .expect("fragmented text send should succeed");
+
+                        session
+                            .send(WsMessage::Fragmented(bin_srv, Opcode::Binary, 7))
+                            .await
+                            .expect("fragmented binary send should succeed");
+                    }
+                },
+                |upgrade| {
+                    let _ = upgrade.default_upgrade();
+                },
+            );
+        })
+        .await
+        .expect("server spawn should succeed");
+
+    let url = format!("ws://{}/frag", handle.addr());
+    let (mut ws, _) = timeout(TEST_TIMEOUT, connect_async(&url))
+        .await
+        .expect("WS connect timed out")
+        .expect("WS connect failed");
+
+    let text_msg = timeout(TEST_TIMEOUT, ws.next())
+        .await
+        .expect("fragmented text receive timed out")
+        .expect("WS stream ended")
+        .expect("WS frame error");
+    assert_eq!(text_msg, Message::Text(utf8_text));
+
+    let bin_msg = timeout(TEST_TIMEOUT, ws.next())
+        .await
+        .expect("fragmented binary receive timed out")
+        .expect("WS stream ended")
+        .expect("WS frame error");
+    assert_eq!(bin_msg, Message::Binary(binary_data));
+
+    let _ = ws.close(None).await;
+    timeout(TEST_TIMEOUT, handle.shutdown())
+        .await
+        .expect("shutdown timed out")
+        .expect("shutdown failed");
+}
+
+#[tokio::test]
+async fn ws_backpressure_slow_reader_ordered_no_drops() {
+    const MESSAGE_COUNT: usize = 150;
+    const PAYLOAD_SIZE: usize = 2048;
+
+    let (send_done_tx, send_done_rx) = oneshot::channel::<Result<(), String>>();
+    let send_done_tx = Arc::new(Mutex::new(Some(send_done_tx)));
+
+    let handle =
+        ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, move |app| {
+            let settings = WsRouteSettings {
+                // Disable permessage-deflate so payload sizes map 1:1 to wire bytes,
+                // and use a small max_backpressure budget to force drain pauses.
+                compression: 0,
+                max_backpressure: 4096,
+                close_on_backpressure_limit: false,
+                ..WsRouteSettings::default()
+            };
+
+            app.ws(
+                "/burst",
+                settings,
+                move |session| {
+                    let send_done_tx = Arc::clone(&send_done_tx);
+                    async move {
+                        let mut outcome = Ok(());
+                        for seq in 0..MESSAGE_COUNT {
+                            let mut payload = vec![b'X'; PAYLOAD_SIZE];
+                            let prefix = format!("{seq:06}:");
+                            payload[..prefix.len()].copy_from_slice(prefix.as_bytes());
+                            if let Err(err) = session
+                                .send(WsMessage::Message(payload, Opcode::Binary))
+                                .await
+                            {
+                                outcome = Err(format!("send failed at seq {seq}: {err}"));
+                                break;
+                            }
+                        }
+                        if let Some(tx) = send_done_tx.lock().await.take() {
+                            let _ = tx.send(outcome);
+                        }
+                    }
+                },
+                |upgrade| {
+                    let _ = upgrade.default_upgrade();
+                },
+            );
+        })
+        .await
+        .expect("server spawn should succeed");
+
+    let url = format!("ws://{}/burst", handle.addr());
+    let (mut ws, _) = timeout(TEST_TIMEOUT, connect_async(&url))
+        .await
+        .expect("WS connect timed out")
+        .expect("WS connect failed");
+
+    // Read slowly to induce socket backpressure while verifying strict order,
+    // zero drops, and zero duplicates.
+    let mut received = 0usize;
+    while received < MESSAGE_COUNT {
+        if received.is_multiple_of(10) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let frame = timeout(TEST_TIMEOUT, ws.next())
+            .await
+            .expect("burst message receive timed out")
+            .expect("WS stream ended early")
+            .expect("WS frame error");
+
+        let data = match frame {
+            Message::Binary(b) => b,
+            other => panic!("expected binary message at index {received}, got {other:?}"),
+        };
+        assert_eq!(data.len(), PAYLOAD_SIZE);
+        let expected_prefix = format!("{received:06}:");
+        assert_eq!(
+            &data[..expected_prefix.len()],
+            expected_prefix.as_bytes(),
+            "out-of-order, dropped, or duplicate message at index {received}"
+        );
+        received += 1;
+    }
+
+    let send_result = timeout(TEST_TIMEOUT, send_done_rx)
+        .await
+        .expect("waiting for server burst completion timed out")
+        .expect("server burst channel closed");
+    assert_eq!(send_result, Ok(()));
+
+    let _ = ws.close(None).await;
+    timeout(TEST_TIMEOUT, handle.shutdown())
+        .await
+        .expect("shutdown timed out")
+        .expect("shutdown failed");
+}
+
+#[tokio::test]
+async fn ws_ping_pong_and_missing_key_rejected_with_400() {
+    let (ping_seen_tx, ping_seen_rx) = oneshot::channel::<Option<Vec<u8>>>();
+    let ping_seen_tx = Arc::new(Mutex::new(Some(ping_seen_tx)));
+
+    let handle =
+        ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, move |app| {
+            app.ws(
+                "/ws",
+                WsRouteSettings::default(),
+                move |mut session| {
+                    let ping_seen_tx = Arc::clone(&ping_seen_tx);
+                    async move {
+                        while let Some(msg) = session.recv().await {
+                            match msg {
+                                WsMessage::Ping(payload) => {
+                                    if let Some(tx) = ping_seen_tx.lock().await.take() {
+                                        let _ = tx.send(payload);
+                                    }
+                                }
+                                WsMessage::Close(_, _) => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                },
+                |upgrade| {
+                    let _ = upgrade.default_upgrade();
+                },
+            );
+
+            // uWebSockets yields from `.ws()` when `Sec-WebSocket-Key` is absent or invalid,
+            // falling through to a regular HTTP route on the same pattern.
+            app.get("/ws", |mut exchange| async move {
+                exchange.status("400 Bad Request");
+                let _ = exchange
+                    .respond(Some(b"Missing Sec-WebSocket-Key".to_vec()), true)
+                    .await;
+            });
+
+            // Also exercise `WsUpgrade::reject` directly inside the upgrade hook.
+            app.ws(
+                "/ws-reject",
+                WsRouteSettings::default(),
+                |_session| async move {},
+                |upgrade| {
+                    let _ = upgrade.reject("400 Bad Request", Some(b"Upgrade rejected".to_vec()));
+                },
+            );
+        })
+        .await
+        .expect("server spawn should succeed");
+
+    // 1. Verify Ping/Pong works end-to-end
+    let url = format!("ws://{}/ws", handle.addr());
+    let (mut ws, _) = timeout(TEST_TIMEOUT, connect_async(&url))
+        .await
+        .expect("WS connect timed out")
+        .expect("WS connect failed");
+
+    let ping_payload = b"hello-ping".to_vec();
+    ws.send(Message::Ping(ping_payload.clone()))
+        .await
+        .expect("sending Ping should succeed");
+
+    let pong = timeout(TEST_TIMEOUT, ws.next())
+        .await
+        .expect("Pong reply timed out")
+        .expect("WS stream ended")
+        .expect("WS frame error");
+    assert_eq!(pong, Message::Pong(ping_payload.clone()));
+
+    let server_ping = timeout(TEST_TIMEOUT, ping_seen_rx)
+        .await
+        .expect("waiting for server ping callback timed out")
+        .expect("server ping channel closed");
+    assert_eq!(server_ping, Some(ping_payload));
+
+    let _ = ws.close(None).await;
+
+    // 2. Plain HTTP GET /ws without Sec-WebSocket-Key receives 400 Bad Request (zero panic).
+    let mut stream = timeout(TEST_TIMEOUT, TcpStream::connect(handle.addr()))
+        .await
+        .expect("TCP connect timed out")
+        .expect("TCP connect failed");
+
+    let plain_get = concat!(
+        "GET /ws HTTP/1.1\r\n",
+        "Host: localhost\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+    );
+    stream.write_all(plain_get.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut raw_res = Vec::new();
+    timeout(TEST_TIMEOUT, stream.read_to_end(&mut raw_res))
+        .await
+        .expect("400 response read timed out")
+        .expect("400 response read failed");
+
+    let res_text = String::from_utf8_lossy(&raw_res);
+    assert!(
+        res_text.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "expected 400 Bad Request for plain GET /ws, got: {res_text:?}"
+    );
+
+    // 3. Explicit upgrade hook rejection returns 400 Bad Request cleanly.
+    let mut reject_stream = timeout(TEST_TIMEOUT, TcpStream::connect(handle.addr()))
+        .await
+        .expect("TCP connect timed out")
+        .expect("TCP connect failed");
+
+    let reject_upgrade = concat!(
+        "GET /ws-reject HTTP/1.1\r\n",
+        "Host: localhost\r\n",
+        "Upgrade: websocket\r\n",
+        "Connection: Upgrade\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        "Sec-WebSocket-Version: 13\r\n",
+        "\r\n",
+    );
+    reject_stream
+        .write_all(reject_upgrade.as_bytes())
+        .await
+        .unwrap();
+    reject_stream.flush().await.unwrap();
+
+    let mut reject_res = Vec::new();
+    timeout(TEST_TIMEOUT, reject_stream.read_to_end(&mut reject_res))
+        .await
+        .expect("400 reject response read timed out")
+        .expect("400 reject response read failed");
+
+    let reject_text = String::from_utf8_lossy(&reject_res);
+    assert!(
+        reject_text.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "expected 400 Bad Request from upgrade.reject, got: {reject_text:?}"
+    );
+    assert!(
+        reject_text.ends_with("\r\n\r\nUpgrade rejected"),
+        "expected rejection body, got: {reject_text:?}"
+    );
+
+    timeout(TEST_TIMEOUT, handle.shutdown())
+        .await
+        .expect("shutdown timed out")
+        .expect("shutdown failed");
+}

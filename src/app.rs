@@ -2,12 +2,13 @@ use std::future::Future;
 use std::sync::Arc;
 
 use tokio::sync::oneshot::Receiver;
-use uwebsockets_rs::app::Application;
+use uwebsockets_rs::app::{Application, NativeApp};
 use uwebsockets_rs::http_request::HttpRequest as SyncHttpRequest;
 use uwebsockets_rs::http_response::HttpResponseStruct;
 use uwebsockets_rs::listen_socket::ListenSocket;
 use uwebsockets_rs::us_socket_context_options::UsSocketContextOptions;
 use uwebsockets_rs::uws_loop::get_loop;
+use uwebsockets_rs::UwsError;
 
 use crate::data_storage::{DataStorage, SharedDataStorage};
 use crate::http_exchange::{HttpExchange, DEFAULT_MAX_BODY_SIZE};
@@ -32,18 +33,26 @@ impl<const SSL: bool> AppStruct<SSL> {
     pub fn new(
         sockets_config: UsSocketContextOptions,
         shutdown_stream: Option<Receiver<()>>,
-    ) -> Self {
+    ) -> Result<Self, UwsError> {
         let uws_loop = get_loop();
         let loop_bridge = EventLoopBridge::from_uws_loop(uws_loop);
-        let native_app = Application::<SSL>::new(sockets_config);
-        AppStruct {
+        let native_app = Application::<SSL>::new(sockets_config)?;
+        Ok(AppStruct {
             data_storage: Some(Default::default()),
             global_data_storage: Default::default(),
             loop_bridge,
             native_app,
             shutdown_stream,
             max_body_size: DEFAULT_MAX_BODY_SIZE,
-        }
+        })
+    }
+
+    pub(crate) fn loop_bridge(&self) -> EventLoopBridge {
+        self.loop_bridge.clone()
+    }
+
+    pub(crate) fn native_app_handle(&self) -> NativeApp {
+        self.native_app.get_native_app()
     }
 
     /// Configures the maximum request body size (in bytes) accepted by
@@ -244,7 +253,7 @@ impl<const SSL: bool> AppStruct<SSL> {
     pub fn listen(
         &mut self,
         port: u16,
-        handler: Option<impl FnOnce(ListenSocket) + Unpin + 'static>,
+        handler: Option<impl FnOnce(Option<ListenSocket>) + Unpin + 'static>,
     ) -> &mut Self {
         if let Some(shutdown_stream) = self.shutdown_stream.take() {
             let app_token = LoopHandleStore::insert(self.native_app.get_native_app());

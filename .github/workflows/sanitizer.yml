@@ -34,9 +34,9 @@ jobs:
           cp -R async_uws/.github/candidate/. .
           for crate in libuwebsockets-sys uwebsockets_rs async_uws; do git -C "$crate" rev-parse HEAD; done
       - run: |
-          printf '%s\n' 'deb-src [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie main' \
-            'deb-src [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian-security trixie-security main' \
-            > /etc/apt/sources.list.d/sanitizer-src.list
+          # Use the image's configured mirrors and archive signing key.
+          sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
+          grep -q '^Types: .*deb-src' /etc/apt/sources.list.d/debian.sources
           apt-get update
           apt-get install -y --no-install-recommends build-essential rsync python3 clang cmake libclang-rt-dev pkg-config libclang-dev libuv1-dev libssl-dev zlib1g-dev
           rustup toolchain install nightly --profile minimal --component rust-src

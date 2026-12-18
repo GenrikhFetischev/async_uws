@@ -1,51 +1,13 @@
-name: 0.2.0 candidate matrix
+name: 0.2.0 Intel macOS retry
 on: push
 permissions:
   contents: read
 jobs:
-  debian-release:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: async_uws
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: GenrikhFetischev/uwebsockets_rs
-          ref: a8d71ac772c193dc222bd2efb2948695c000335b
-          path: uwebsockets_rs
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: GenrikhFetischev/libuwebsockets-sys
-          ref: ddde50c1129c9d3f17395a53b786c75bb1f1b21a
-          path: libuwebsockets-sys
-          submodules: recursive
-          persist-credentials: false
-      - name: Assemble candidate workspace
-        run: |
-          cp -R async_uws/.github/candidate/. .
-          for crate in libuwebsockets-sys uwebsockets_rs async_uws; do git -C "$crate" rev-parse HEAD; done
-      - name: Build and test optimized crates on Debian
-        shell: bash
-        run: |
-          git -C libuwebsockets-sys submodule status --recursive | tee debian.log
-          docker build --progress=plain . 2>&1 | tee -a debian.log
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: debian-${{ matrix.os }}
-          path: debian.log
   verify:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm]
+        os: [macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -72,14 +34,33 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - if: runner.os == 'Linux'
+      - name: Locate OpenSSL and pkg-config
+        timeout-minutes: 5
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libclang-dev libuv1-dev libssl-dev zlib1g-dev
-      - if: runner.os == 'macOS'
+          command -v pkg-config || brew install pkg-config
+          test -f /usr/local/opt/openssl@3/lib/pkgconfig/openssl.pc || brew install openssl@3
+          export PKG_CONFIG_PATH="/usr/local/opt/openssl@3/lib/pkgconfig"
+          pkg-config --modversion openssl
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          if ! pkg-config --exists libuv; then echo "BUILD_UV=yes" >> "$GITHUB_ENV"; fi
+      - uses: actions/checkout@v4
+        if: env.BUILD_UV == 'yes'
+        with:
+          repository: libuv/libuv
+          ref: 5152db2cbfeb5582e9c27c5ea1dba2cd9e10759b
+          path: target/uv-src
+          persist-credentials: false
+      - name: Build missing libuv 1.51.0
+        if: env.BUILD_UV == 'yes'
         run: |
-          brew install libuv openssl@3 pkg-config
-          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
+          cmake -S target/uv-src -B target/uv-build -DCMAKE_BUILD_TYPE=Release -DLIBUV_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/uv" -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build target/uv-build -j 3
+          cmake --install target/uv-build
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/uv/lib/pkgconfig:$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+      - run: pkg-config --modversion libuv openssl
       - run: cargo fetch --locked
       - name: Check native ABI, runtime and system installations
         shell: bash
@@ -108,5 +89,3 @@ jobs:
           path: |
             target/upgrade
             target/leaks-*.log
-  sanitizer:
-    uses: ./.github/workflows/sanitizer.yml

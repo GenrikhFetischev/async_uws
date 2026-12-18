@@ -1131,7 +1131,7 @@ where
             },
         )),
         open: Some(Box::new(
-            move |ws: WebSocketStruct<SSL, WsLoopState<SSL>>| {
+            move |ws: &mut WebSocketStruct<SSL, WsLoopState<SSL>>| {
                 let admission = if let Some(rt) = &runtime {
                     let Some(permit) = rt.admit_ws(inbound_limit.saturating_add(max_backpressure))
                     else {
@@ -1144,7 +1144,10 @@ where
                 };
                 let handler = handler.clone();
                 let loop_bridge = loop_bridge_open.clone();
-                let ws_token = LoopHandleStore::insert(ws);
+                let Ok(handle) = ws.handle() else {
+                    return;
+                };
+                let ws_token = LoopHandleStore::insert(handle);
 
                 let session_init = LoopHandleStore::with_mut(ws_token, |ws| {
                     ws.with_user_data_mut(|state| {
@@ -1228,32 +1231,32 @@ fn dispatch_native_inbound<const SSL: bool>(
 }
 
 fn on_message<const SSL: bool>(
-    mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
+    ws: &mut WebSocketStruct<SSL, WsLoopState<SSL>>,
     message: &[u8],
     opcode: Opcode,
 ) {
-    dispatch_native_inbound(&mut ws, WsMessage::Message(message.to_vec(), opcode));
+    dispatch_native_inbound(ws, WsMessage::Message(message.to_vec(), opcode));
 }
 
 fn on_ping<const SSL: bool>(
-    mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
+    ws: &mut WebSocketStruct<SSL, WsLoopState<SSL>>,
     message: Option<&[u8]>,
 ) {
-    dispatch_native_inbound(&mut ws, WsMessage::Ping(message.map(Vec::from)));
+    dispatch_native_inbound(ws, WsMessage::Ping(message.map(Vec::from)));
 }
 
 fn on_pong<const SSL: bool>(
-    mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
+    ws: &mut WebSocketStruct<SSL, WsLoopState<SSL>>,
     message: Option<&[u8]>,
 ) {
-    dispatch_native_inbound(&mut ws, WsMessage::Pong(message.map(Vec::from)));
+    dispatch_native_inbound(ws, WsMessage::Pong(message.map(Vec::from)));
 }
 
-fn on_drain<const SSL: bool>(mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>) {
+fn on_drain<const SSL: bool>(ws: &mut WebSocketStruct<SSL, WsLoopState<SSL>>) {
     let Some(outbound) = ws.with_user_data(|s| Rc::clone(&s.outbound)).ok().flatten() else {
         return;
     };
-    let mut transport = NativeSocketTransport(&mut ws);
+    let mut transport = NativeSocketTransport(ws);
     let result = outbound.borrow_mut().flush(&mut transport);
     if let Err(err) = result {
         tracing::debug!("[async_uws] Error flushing WebSocket outbound queue on drain: {err}");
@@ -1261,13 +1264,19 @@ fn on_drain<const SSL: bool>(mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>) {
 }
 
 fn on_close<const SSL: bool>(
-    ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
+    ws: &mut WebSocketStruct<SSL, WsLoopState<SSL>>,
     code: i32,
     reason: Option<&str>,
 ) {
     let _ = ws.with_user_data_mut(|state| {
         state.is_open.store(false, Ordering::Release);
-        state.outbound.borrow_mut().mark_closed();
+        // Native send can synchronously close while flush owns the queue.
+        // The outstanding Rc drops its buffers when that send returns.
+        if let Ok(mut queue) = state.outbound.try_borrow_mut() {
+            queue.mark_closed();
+        } else {
+            state.drain_notify.notify_waiters();
+        }
         if let Some(ws_token) = state.ws_token.take() {
             let _ = LoopHandleStore::remove(ws_token);
         }
@@ -1278,14 +1287,12 @@ fn on_close<const SSL: bool>(
 }
 
 fn on_subscription<const SSL: bool>(
-    _ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
-    topic: &str,
+    _ws: &mut WebSocketStruct<SSL, WsLoopState<SSL>>,
+    _topic: &str,
     new_count: i32,
     old_count: i32,
 ) {
-    tracing::debug!(
-        "[async_uws] WebSocket subscription changed for topic '{topic}': {old_count} -> {new_count}"
-    );
+    tracing::debug!("[async_uws] WebSocket subscription changed: {old_count} -> {new_count}");
 }
 
 // ---------------------------------------------------------------------------

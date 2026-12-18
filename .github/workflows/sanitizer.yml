@@ -1,0 +1,52 @@
+name: Native sanitizers
+on: workflow_call
+permissions:
+  contents: read
+jobs:
+  sanitizer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        mode: [address, thread, adapter]
+    runs-on: ${{ matrix.os }}
+    container: rust:1.100.1-trixie
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: async_uws
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: GenrikhFetischev/uwebsockets_rs
+          ref: 77de4faf52d2791eeea47548e53fefd5ab19cd05
+          path: uwebsockets_rs
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: GenrikhFetischev/libuwebsockets-sys
+          ref: ddde50c1129c9d3f17395a53b786c75bb1f1b21a
+          path: libuwebsockets-sys
+          submodules: recursive
+          persist-credentials: false
+      - name: Assemble candidate workspace
+        run: |
+          cp -R async_uws/.github/candidate/. .
+          for crate in libuwebsockets-sys uwebsockets_rs async_uws; do git -C "$crate" rev-parse HEAD; done
+      - run: |
+          printf '%s\n' 'deb-src [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie main' \
+            'deb-src [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian-security trixie-security main' \
+            > /etc/apt/sources.list.d/sanitizer-src.list
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential rsync python3 clang cmake libclang-rt-dev pkg-config libclang-dev libuv1-dev libssl-dev zlib1g-dev
+          rustup toolchain install nightly --profile minimal --component rust-src
+      - name: Run sanitizer tests with and without TLS
+        env:
+          RUSTUP_TOOLCHAIN: nightly
+        shell: bash
+        run: sh scripts/run-sanitizer.sh "${{ matrix.mode }}" 2>&1 | tee sanitizer.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sanitizer-${{ matrix.os }}-${{ matrix.mode }}
+          path: sanitizer.log

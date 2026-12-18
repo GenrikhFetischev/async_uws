@@ -1,66 +1,112 @@
-name: CI
-
-on:
-  push:
-  pull_request:
-  workflow_dispatch:
-  schedule:
-    - cron: '0 4 * * 1'
-
+name: 0.2.0 candidate matrix
+on: push
+permissions:
+  contents: read
 jobs:
-  check:
-    name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+  debian-release:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: async_uws
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: GenrikhFetischev/uwebsockets_rs
+          ref: 77de4faf52d2791eeea47548e53fefd5ab19cd05
+          path: uwebsockets_rs
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: GenrikhFetischev/libuwebsockets-sys
+          ref: ddde50c1129c9d3f17395a53b786c75bb1f1b21a
+          path: libuwebsockets-sys
+          submodules: recursive
+          persist-credentials: false
+      - name: Assemble candidate workspace
+        run: |
+          cp -R async_uws/.github/candidate/. .
+          for crate in libuwebsockets-sys uwebsockets_rs async_uws; do git -C "$crate" rev-parse HEAD; done
+      - name: Build and test optimized crates on Debian
+        shell: bash
+        run: |
+          git -C libuwebsockets-sys submodule status --recursive | tee debian.log
+          docker build --progress=plain . 2>&1 | tee -a debian.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: debian-${{ matrix.os }}
+          path: debian.log
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: async_uws
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: GenrikhFetischev/uwebsockets_rs
+          ref: 77de4faf52d2791eeea47548e53fefd5ab19cd05
+          path: uwebsockets_rs
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: GenrikhFetischev/libuwebsockets-sys
+          ref: ddde50c1129c9d3f17395a53b786c75bb1f1b21a
+          path: libuwebsockets-sys
+          submodules: recursive
+          persist-credentials: false
+      - name: Assemble candidate workspace
+        run: |
+          cp -R async_uws/.github/candidate/. .
+          for crate in libuwebsockets-sys uwebsockets_rs async_uws; do git -C "$crate" rev-parse HEAD; done
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
-      - name: Install Linux prerequisites
-        if: runner.os == 'Linux'
+          components: rustfmt, clippy
+      - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            libclang-dev \
-            libssl-dev \
-            libuv1-dev \
-            pkg-config \
-            zlib1g-dev
-      - name: Install macOS prerequisites
+          sudo apt-get install -y pkg-config libclang-dev libuv1-dev libssl-dev zlib1g-dev
+      - if: runner.os == 'macOS'
+        run: |
+          brew install libuv openssl@3 pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
+      - run: cargo fetch --locked
+      - name: Check native ABI, runtime and system installations
+        shell: bash
+        run: |
+          mkdir -p target/upgrade
+          python3 scripts/upgrade.py 2>&1 | tee target/upgrade/check.log
+          cmp Cargo.lock async_uws/.github/candidate/Cargo.lock
+      - run: python3 scripts/test_candidate.py
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Scan default and plain test binaries for leaks
         if: runner.os == 'macOS'
-        run: |
-          brew install pkg-config libuv openssl@3
-          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
-      - name: Test and Clippy
-        run: |
-          cargo test --locked
-          cargo clippy --locked --all-targets -- -D warnings
-
-  asan:
-    name: AddressSanitizer (ubuntu-latest)
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - name: Install Linux prerequisites
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            libclang-dev \
-            libssl-dev \
-            libuv1-dev \
-            pkg-config \
-            zlib1g-dev
-      - name: Run tests under AddressSanitizer
+        run: python3 scripts/leaks.py
+      - run: cargo doc --workspace --locked --no-deps
         env:
-          RUSTFLAGS: "-Z sanitizer=address"
-          CFLAGS_x86_64_unknown_linux_gnu: -fsanitize=address
-          CXXFLAGS_x86_64_unknown_linux_gnu: -fsanitize=address
-        run: cargo test --locked --target x86_64-unknown-linux-gnu
+          RUSTDOCFLAGS: -D warnings
+      - run: |
+          for run in {1..10}
+          do
+            cargo test --workspace --locked
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upgrade-${{ matrix.os }}
+          path: |
+            target/upgrade
+            target/leaks-*.log
+  sanitizer:
+    uses: ./.github/workflows/sanitizer.yml

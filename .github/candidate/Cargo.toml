@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "uwebsockets_rs",
+    "async_uws",
+]
+# Cargo permits only one package with links = "uwebsockets" in a graph.
+exclude = ["libuwebsockets-sys"]
+
+# Use the same candidate in both wrappers before registry publication.
+[patch.crates-io]
+libuwebsockets-sys = { path = "libuwebsockets-sys" }
+uwebsockets_rs = { path = "uwebsockets_rs" }

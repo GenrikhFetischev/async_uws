@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "async_uws"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -511,9 +511,7 @@ dependencies = [
 
 [[package]]
 name = "libuwebsockets-sys"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33fbe02f758771ff60daebb05553afaa51a89897280c08ef16e474f826c288b0"
+version = "0.2.0"
 dependencies = [
  "bindgen",
  "cc",
@@ -1312,9 +1310,7 @@ checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
 
 [[package]]
 name = "uwebsockets_rs"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e63f8e7190bcfa46131259763ab875d3b6c45d5640b59fe0148b060c5ad0ac4a"
+version = "0.2.0"
 dependencies = [
  "base64",
  "libuwebsockets-sys",

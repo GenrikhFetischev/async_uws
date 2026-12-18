@@ -94,7 +94,10 @@ async fn main() {
 fn custom_upgrade(upgrade: WsUpgrade<false>) {
     let req = upgrade.request();
     let Some(ws_key) = req.get_header("sec-websocket-key").map(String::from) else {
-        let _ = upgrade.reject("400 Bad Request", Some(b"Missing Sec-WebSocket-Key".to_vec()));
+        let _ = upgrade.reject(
+            "400 Bad Request",
+            Some(b"Missing Sec-WebSocket-Key".to_vec()),
+        );
         return;
     };
     let ws_protocol = req.get_header("sec-websocket-protocol").map(String::from);
@@ -118,7 +121,7 @@ fn custom_upgrade(upgrade: WsUpgrade<false>) {
 #[derive(Debug, Clone)]
 struct UpgradeReqInfo {
     full_url: String,
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, Vec<u8>)>,
 }
 async fn handler_ws(mut ws: WebSocketSession<false>) {
     let data = ws.data::<SharedData>().unwrap();

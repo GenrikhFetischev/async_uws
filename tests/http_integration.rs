@@ -11,6 +11,171 @@ use tokio::time::timeout;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[tokio::test]
+async fn builder_freezes_shared_data_after_routes() {
+    struct Greeting(&'static str);
+    let server = async_uws::App::new()
+        .get("/", |req| async move { req.data::<Greeting>().unwrap().0 })
+        .post("/echo", |req| async move { req.collect().await })
+        .data(Greeting("hello"))
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    assert!(addr.ip().is_loopback());
+    assert_eq!(
+        send_raw_http(
+            addr,
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .await
+        .body,
+        b"hello"
+    );
+    assert_eq!(send_raw_http(addr, b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc").await.body,b"abc");
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn early_response_does_not_wait_for_remaining_upload() {
+    let server = async_uws::App::new()
+        .post("/", |_| async { "done" })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let res = send_raw_http(
+        server.local_addr(),
+        b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1024\r\n\r\nabc",
+    )
+    .await;
+    assert_eq!(res.body, b"done");
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn overload_and_shutdown_signal_are_observable() {
+    let entered = Arc::new(Notify::new());
+    let signal = entered.clone();
+    let server = async_uws::App::new()
+        .server_config(async_uws::ServerConfig {
+            max_http_handlers: 1,
+            ..Default::default()
+        })
+        .get("/", move |req| {
+            let signal = signal.clone();
+            async move {
+                signal.notify_one();
+                req.cancelled().await;
+                "finished"
+            }
+        })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let req = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let first = tokio::spawn(send_raw_http(addr, req));
+    timeout(TEST_TIMEOUT, entered.notified()).await.unwrap();
+    assert_eq!(server.stats().active_http_handlers, 1);
+    assert_eq!(server.stats().reserved_queue_bytes, 256 * 1024);
+    assert_eq!(
+        send_raw_http(addr, req).await.status_line,
+        "HTTP/1.1 503 Service Unavailable"
+    );
+    assert_eq!(server.stats().rejected_requests, 1);
+    timeout(TEST_TIMEOUT, server.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.await.unwrap().body, b"finished");
+}
+
+#[tokio::test]
+async fn sized_stream_retries_a_slow_reader_in_order() {
+    const N: usize = 96;
+    const SIZE: usize = 65536;
+    let server = async_uws::App::new()
+        .get("/", |_| async {
+            async_uws::Body::sized_stream(
+                (N * SIZE) as u64,
+                futures_util::stream::iter((0..N).map(|i| bytes::Bytes::from(vec![i as u8; SIZE]))),
+            )
+        })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut socket = TcpStream::connect(server.local_addr()).await.unwrap();
+    socket
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let mut wire = Vec::new();
+    timeout(TEST_TIMEOUT, socket.read_to_end(&mut wire))
+        .await
+        .unwrap()
+        .unwrap();
+    let offset = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert!(String::from_utf8_lossy(&wire[..offset])
+        .to_lowercase()
+        .contains(&format!("content-length: {}", N * SIZE)));
+    assert_eq!(wire.len() - offset, N * SIZE);
+    for (i, chunk) in wire[offset..].chunks(SIZE).enumerate() {
+        assert!(chunk.iter().all(|&b| b == i as u8));
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn builder_streams_chunked_response() {
+    let server = async_uws::App::new()
+        .get("/", |_| async {
+            async_uws::Body::stream(futures_util::stream::iter([
+                bytes::Bytes::from_static(b"one"),
+                bytes::Bytes::new(),
+                bytes::Bytes::from_static(b"two"),
+            ]))
+        })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let res = send_raw_http(
+        server.local_addr(),
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.header("transfer-encoding"), Some("chunked"));
+    assert_eq!(res.body, b"3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n");
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn builder_preserves_opaque_and_duplicate_headers() {
+    let server = async_uws::App::new()
+        .get("/", |req| async move {
+            let mut response = async_uws::Response::default();
+            for v in req.headers.get_all("x-opaque") {
+                response.headers_mut().append("x-opaque", v.clone());
+            }
+            response
+        })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut socket = TcpStream::connect(server.local_addr()).await.unwrap();
+    socket.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Opaque: \xff\r\nX-Opaque: two\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut wire = Vec::new();
+    timeout(TEST_TIMEOUT, socket.read_to_end(&mut wire))
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = b"x-opaque: \xff\r\nx-opaque: two\r\n";
+    assert!(wire
+        .windows(expected.len())
+        .any(|w| w.eq_ignore_ascii_case(expected)));
+    server.shutdown().await.unwrap();
+}
+
 struct RawHttpResponse {
     status_line: String,
     headers: Vec<(String, String)>,
@@ -287,6 +452,20 @@ async fn http_max_body_size_rejects_oversized_payload() {
     let res = send_raw_http(handle.addr(), &req).await;
     assert_eq!(res.status_line, "HTTP/1.1 413 Payload Too Large");
 
+    // A known length is rejected before the handler runs. A chunked upload
+    // must also inform the already-running handler of the limit.
+    let mut err_rx = err_rx;
+    assert!(matches!(
+        err_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let mut chunked = b"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n80\r\n".to_vec();
+    chunked.extend_from_slice(&oversized);
+    chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+    assert_eq!(
+        send_raw_http(handle.addr(), &chunked).await.status_line,
+        "HTTP/1.1 413 Payload Too Large"
+    );
     let observed_err = timeout(TEST_TIMEOUT, err_rx)
         .await
         .expect("waiting for handler error timed out")

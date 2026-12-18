@@ -1,20 +1,20 @@
 //! Deep WebSocket session module (`WebSocketSession`, `WsSender`, `WsReceiver`,
-//! `WsRouteSettings`), pure frame [`Fragmenter`], unified FIFO outbound
-//! backpressure engine ([`OutboundQueue`]), typed [`WsError`], and the
-//! [`SocketTransport`] seam.
+//! `WsRouteSettings`), lazy frame segmentation, unified FIFO outbound
+//! backpressure engine (`OutboundQueue`), typed [`WsError`], and the
+//! `SocketTransport` seam.
 //!
 //! This module contains zero `unsafe` code. Loop-side per-socket state
-//! ([`WsLoopState`]) is stored directly in `uwebsockets_rs`'s typed
+//! (`WsLoopState`) is stored directly in `uwebsockets_rs`'s typed
 //! `WebSocketStruct<SSL, WsLoopState<SSL>>` slot, and outbound/close
 //! operations dispatch onto the owning Event Loop thread via
-//! [`EventLoopBridge`] + [`LoopHandleStore`].
+//! `EventLoopBridge` + `LoopHandleStore`.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -91,111 +91,94 @@ impl From<LoopError> for WsError {
 // OutboundFrame & Fragmenter
 // ---------------------------------------------------------------------------
 
-/// A single WebSocket frame (or fragment) ready for [`OutboundQueue`].
+/// A single WebSocket frame (or fragment) ready for `OutboundQueue`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OutboundFrame {
-    pub(crate) payload: Vec<u8>,
+    pub(crate) payload: bytes::Bytes,
+    split: Option<(usize, bool)>,
     pub(crate) opcode: Opcode,
     pub(crate) compress: bool,
     pub(crate) fin: bool,
 }
 
-/// Pure frame-splitting logic for `WebSocketSession`.
-///
-/// Splits [`Opcode::Text`] payloads strictly on UTF-8 codepoint boundaries in
-/// `O(N)` time after upfront UTF-8 validation, and splits [`Opcode::Binary`]
-/// (and all other non-text opcodes) on raw byte boundaries without requiring
-/// UTF-8.
-pub(crate) struct Fragmenter;
-
-impl Fragmenter {
-    /// Splits `payload` into one or more [`OutboundFrame`]s of up to
-    /// `chunk_size` bytes (or one full codepoint for `Opcode::Text` when
-    /// `chunk_size` is smaller than that codepoint's UTF-8 byte length).
-    pub(crate) fn fragment(
+// A queued fragmented message retains one shared buffer. Only advance it
+// after the transport accepts a fragment, including Backpressure.
+impl OutboundFrame {
+    fn fragmented(
         payload: Vec<u8>,
         opcode: Opcode,
-        chunk_size: usize,
+        size: usize,
         compress: bool,
-    ) -> Result<VecDeque<OutboundFrame>, WsError> {
-        if chunk_size == 0 {
+    ) -> Result<Self, WsError> {
+        if size == 0 {
             return Err(WsError::InvalidChunkSize);
         }
-
-        if payload.is_empty() {
-            let mut frames = VecDeque::with_capacity(1);
-            frames.push_back(OutboundFrame {
-                payload,
-                opcode,
-                compress,
-                fin: true,
-            });
-            return Ok(frames);
+        let text = opcode == Opcode::Text;
+        if text {
+            std::str::from_utf8(&payload).map_err(|_| WsError::InvalidUtf8)?;
         }
+        Ok(Self {
+            payload: payload.into(),
+            opcode,
+            compress,
+            fin: true,
+            split: Some((size, text)),
+        })
+    }
 
-        match opcode {
-            Opcode::Text => {
-                let text = std::str::from_utf8(&payload).map_err(|_| WsError::InvalidUtf8)?;
-                let bytes = text.as_bytes();
-                let len = bytes.len();
-                let mut frames = VecDeque::new();
-                let mut start = 0;
-
-                while start < len {
-                    let mut end = start.saturating_add(chunk_size).min(len);
-                    // Walk back at most 3 bytes to land on a UTF-8 codepoint boundary.
-                    while end > start && !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    // If chunk_size is smaller than the current codepoint's UTF-8 byte
-                    // length (e.g. chunk_size == 1..3 on a 4-byte emoji), advance to
-                    // the next codepoint boundary so we always make forward progress.
-                    if end == start {
-                        end = start + 1;
-                        while end < len && !text.is_char_boundary(end) {
-                            end += 1;
-                        }
-                    }
-
-                    let is_first = frames.is_empty();
-                    let is_last = end == len;
-                    frames.push_back(OutboundFrame {
-                        payload: bytes[start..end].to_vec(),
-                        opcode: if is_first {
-                            Opcode::Text
-                        } else {
-                            Opcode::Continuation
-                        },
-                        compress,
-                        fin: is_last,
-                    });
-                    start = end;
-                }
-
-                Ok(frames)
+    fn next_len(&self) -> usize {
+        let bytes = &self.payload;
+        let Some((size, text)) = self.split else {
+            return bytes.len();
+        };
+        let mut end = size.min(bytes.len());
+        if text && end < bytes.len() {
+            while end > 0 && bytes[end] & 0xc0 == 0x80 {
+                end -= 1;
             }
-            other => {
-                let mut chunks = payload.chunks(chunk_size).peekable();
-                let mut frames = VecDeque::with_capacity(payload.len().div_ceil(chunk_size));
-                let mut is_first = true;
-
-                while let Some(chunk) = chunks.next() {
-                    let is_last = chunks.peek().is_none();
-                    frames.push_back(OutboundFrame {
-                        payload: chunk.to_vec(),
-                        opcode: if is_first {
-                            other
-                        } else {
-                            Opcode::Continuation
-                        },
-                        compress,
-                        fin: is_last,
-                    });
-                    is_first = false;
+            if end == 0 {
+                end = 1;
+                while end < bytes.len() && bytes[end] & 0xc0 == 0x80 {
+                    end += 1;
                 }
-
-                Ok(frames)
             }
+        }
+        end
+    }
+
+    fn advance(&mut self, len: usize) {
+        bytes::Buf::advance(&mut self.payload, len);
+        self.opcode = Opcode::Continuation;
+    }
+}
+
+#[cfg(test)]
+struct Fragmenter;
+#[cfg(test)]
+impl Fragmenter {
+    // Collect the production cursor for tests that assert each frame.
+    fn fragment(
+        payload: Vec<u8>,
+        opcode: Opcode,
+        size: usize,
+        compress: bool,
+    ) -> Result<VecDeque<OutboundFrame>, WsError> {
+        let mut cursor = OutboundFrame::fragmented(payload, opcode, size, compress)?;
+        let mut frames = VecDeque::new();
+        loop {
+            let len = cursor.next_len();
+            let fin = len == cursor.payload.len();
+            frames.push_back(OutboundFrame {
+                payload: cursor.payload.slice(..len),
+                split: None,
+                opcode: cursor.opcode,
+                compress,
+                fin,
+            });
+            if fin {
+                return Ok(frames);
+            }
+            cursor.advance(len);
         }
     }
 }
@@ -245,7 +228,7 @@ pub(crate) struct OutboundQueue {
 }
 
 impl OutboundQueue {
-    /// Creates an empty [`OutboundQueue`] with the given `max_backpressure`
+    /// Creates an empty `OutboundQueue` with the given `max_backpressure`
     /// byte budget.
     pub(crate) fn new(max_backpressure: usize) -> Self {
         Self {
@@ -362,20 +345,24 @@ impl OutboundQueue {
                 break;
             }
 
-            match transport.send_frame(&front.payload, front.opcode, front.compress, front.fin) {
-                Ok(NativeSendStatus::Success) => {
-                    if let Some(sent) = self.queue.pop_front() {
-                        self.queued_bytes = self.queued_bytes.saturating_sub(sent.payload.len());
+            let len = front.next_len();
+            let last = len == front.payload.len();
+            match transport.send_frame(
+                &front.payload[..len],
+                front.opcode,
+                front.compress,
+                last && front.fin,
+            ) {
+                Ok(status @ (NativeSendStatus::Success | NativeSendStatus::Backpressure)) => {
+                    self.queued_bytes -= len;
+                    if last {
+                        self.queue.pop_front();
+                    } else if let Some(frame) = self.queue.front_mut() {
+                        frame.advance(len);
                     }
-                }
-                Ok(NativeSendStatus::Backpressure) => {
-                    // uWebSockets accepted and buffered this frame internally;
-                    // remove it from our FIFO so `drain` will not re-send it,
-                    // and pause flushing until `drain` fires.
-                    if let Some(sent) = self.queue.pop_front() {
-                        self.queued_bytes = self.queued_bytes.saturating_sub(sent.payload.len());
+                    if status == NativeSendStatus::Backpressure {
+                        break;
                     }
-                    break;
                 }
                 Ok(NativeSendStatus::Dropped) => {
                     return Err(WsError::BackpressureLimit {
@@ -426,6 +413,8 @@ pub struct WsRouteSettings {
     pub send_pings_automatically: bool,
     pub max_lifetime: u16,
     pub inbound_channel_capacity: usize,
+    pub max_inbound_bytes: usize,
+    pub fragment_size: Option<usize>,
 }
 
 impl Default for WsRouteSettings {
@@ -434,7 +423,7 @@ impl Default for WsRouteSettings {
         let decompressor: u32 = CompressOptions::SharedDecompressor.into();
         WsRouteSettings {
             compression: compressor | decompressor,
-            max_payload_length: 16 * 1024,
+            max_payload_length: 1024 * 1024,
             idle_timeout: 120,
             max_backpressure: DEFAULT_WS_MAX_BACKPRESSURE as u32,
             close_on_backpressure_limit: false,
@@ -442,6 +431,8 @@ impl Default for WsRouteSettings {
             send_pings_automatically: true,
             max_lifetime: 0,
             inbound_channel_capacity: DEFAULT_WS_INBOUND_CAPACITY,
+            max_inbound_bytes: 4 * 1024 * 1024,
+            fragment_size: Some(64 * 1024),
         }
     }
 }
@@ -453,7 +444,10 @@ impl Default for WsRouteSettings {
 /// Loop-thread-only per-socket state stored directly in `uwebsockets_rs`'s
 /// typed `WebSocketStruct<SSL, WsLoopState<SSL>>` user-data slot.
 pub(crate) struct WsLoopState<const SSL: bool> {
+    reservation: Option<Arc<crate::builder::Reservation>>,
     pub(crate) inbound_tx: mpsc::Sender<WsMessage>,
+    inbound_bytes: Arc<AtomicUsize>,
+    inbound_limit: usize,
     pub(crate) inbound_rx: Option<mpsc::Receiver<WsMessage>>,
     pub(crate) is_open: Arc<AtomicBool>,
     pub(crate) outbound: Rc<RefCell<OutboundQueue>>,
@@ -476,6 +470,9 @@ impl<const SSL: bool> WsLoopState<SSL> {
         Self {
             inbound_tx,
             inbound_rx: Some(inbound_rx),
+            reservation: None,
+            inbound_bytes: Arc::default(),
+            inbound_limit: 4 * 1024 * 1024,
             is_open: Arc::new(AtomicBool::new(true)),
             outbound: Rc::new(RefCell::new(queue)),
             drain_notify,
@@ -486,7 +483,7 @@ impl<const SSL: bool> WsLoopState<SSL> {
     }
 }
 
-/// Native Event Loop adapter implementing [`SocketTransport`] over
+/// Native Event Loop adapter implementing `SocketTransport` over
 /// [`WebSocketStruct`].
 struct NativeSocketTransport<'a, const SSL: bool>(&'a mut WebSocketStruct<SSL, WsLoopState<SSL>>);
 
@@ -522,13 +519,13 @@ pub(crate) fn dispatch_inbound_message(
     match inbound_tx.try_send(msg) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => {
-            log::warn!(
+            tracing::warn!(
                 "[async_uws] Inbound WebSocket queue full; closing slow consumer with 1013"
             );
             transport.end(1013, Some("Try Again Later"));
         }
         Err(TrySendError::Closed(_)) => {
-            // Receiver was dropped by the application handler; ignore further frames.
+            transport.end(1001, Some("Receiver closed"));
         }
     }
 }
@@ -549,7 +546,7 @@ pub(crate) enum TryEnqueueResult {
 /// Seam for loop-thread WebSocket outbound and close operations.
 ///
 /// Every method is invoked strictly on the owning Event Loop thread inside an
-/// [`EventLoopBridge`] closure.
+/// `EventLoopBridge` closure.
 pub(crate) trait WsSessionOps: Send + Sync + 'static {
     fn try_enqueue_and_flush(
         &self,
@@ -576,13 +573,23 @@ impl<const SSL: bool> WsSessionOps for NativeWsSessionOps<SSL> {
         }
 
         LoopHandleStore::with_mut(self.ws_token, |ws| {
-            let Some(outbound) = ws.user_data().map(|s| Rc::clone(&s.outbound)) else {
+            let Some(outbound) = ws.with_user_data(|s| Rc::clone(&s.outbound)).ok().flatten()
+            else {
                 return Err(WsError::Closed);
             };
             let mut transport = NativeSocketTransport(ws);
             let mut queue = outbound.borrow_mut();
             if queue.is_closed() {
                 return Err(WsError::Closed);
+            }
+            if frames.is_empty() {
+                return Ok(
+                    if queue.queue.is_empty() && transport.buffered_amount() == 0 {
+                        TryEnqueueResult::Sent
+                    } else {
+                        TryEnqueueResult::Backpressured(frames)
+                    },
+                );
             }
             if !queue.can_accept(total_bytes, transport.buffered_amount()) {
                 return Ok(TryEnqueueResult::Backpressured(frames));
@@ -621,7 +628,8 @@ fn build_outbound_frames(
             let total_bytes = payload.len();
             let mut frames = VecDeque::with_capacity(1);
             frames.push_back(OutboundFrame {
-                payload,
+                payload: payload.into(),
+                split: None,
                 opcode,
                 compress,
                 fin,
@@ -630,7 +638,9 @@ fn build_outbound_frames(
         }
         WsMessage::Fragmented(payload, opcode, chunk_size) => {
             let total_bytes = payload.len();
-            let frames = Fragmenter::fragment(payload, opcode, chunk_size, compress)?;
+            let frames = VecDeque::from([OutboundFrame::fragmented(
+                payload, opcode, chunk_size, compress,
+            )?]);
             Ok((frames, total_bytes))
         }
         WsMessage::Ping(payload) => {
@@ -638,7 +648,8 @@ fn build_outbound_frames(
             let total_bytes = payload.len();
             let mut frames = VecDeque::with_capacity(1);
             frames.push_back(OutboundFrame {
-                payload,
+                payload: payload.into(),
+                split: None,
                 opcode: Opcode::Ping,
                 compress: false,
                 fin: true,
@@ -650,7 +661,8 @@ fn build_outbound_frames(
             let total_bytes = payload.len();
             let mut frames = VecDeque::with_capacity(1);
             frames.push_back(OutboundFrame {
-                payload,
+                payload: payload.into(),
+                split: None,
                 opcode: Opcode::Pong,
                 compress: false,
                 fin: true,
@@ -667,7 +679,7 @@ fn build_outbound_frames(
 
 /// Cloneable async sender half of a [`WebSocketSession`].
 ///
-/// Dispatches directly through [`EventLoopBridge`] and [`OutboundQueue`] with
+/// Dispatches directly through `EventLoopBridge` and `OutboundQueue` with
 /// zero background `tokio::spawn` tasks.
 pub struct WsSender<const SSL: bool, E: LoopExecutor = UwsLoopAdapter> {
     loop_bridge: EventLoopBridge<E>,
@@ -675,6 +687,8 @@ pub struct WsSender<const SSL: bool, E: LoopExecutor = UwsLoopAdapter> {
     drain_notify: Arc<Notify>,
     max_backpressure: usize,
     ops: Arc<dyn WsSessionOps>,
+    admission: Arc<tokio::sync::Mutex<()>>,
+    fragment_size: Option<usize>,
 }
 
 impl<const SSL: bool, E: LoopExecutor> Clone for WsSender<SSL, E> {
@@ -685,6 +699,8 @@ impl<const SSL: bool, E: LoopExecutor> Clone for WsSender<SSL, E> {
             drain_notify: Arc::clone(&self.drain_notify),
             max_backpressure: self.max_backpressure,
             ops: Arc::clone(&self.ops),
+            admission: self.admission.clone(),
+            fragment_size: self.fragment_size,
         }
     }
 }
@@ -724,14 +740,121 @@ impl<const SSL: bool, E: LoopExecutor> WsSender<SSL, E> {
             return self.close(code, reason.as_deref()).await;
         }
 
-        let (mut frames, total_bytes) = build_outbound_frames(message, compress, fin)?;
-
-        if total_bytes > self.max_backpressure {
+        // Reject before UTF-8 validation or any per-fragment allocation.
+        let len = message.payload_len();
+        if len > self.max_backpressure {
             return Err(WsError::BackpressureLimit {
                 limit: self.max_backpressure,
             });
         }
 
+        let _admission = self.admission.lock().await;
+        self.send_inner(message, compress, fin, true).await
+    }
+
+    async fn send_inner(
+        &self,
+        message: WsMessage,
+        compress: bool,
+        fin: bool,
+        wait: bool,
+    ) -> Result<(), WsError> {
+        let message = match (message, self.fragment_size) {
+            (WsMessage::Message(data, opcode @ (Opcode::Text | Opcode::Binary)), Some(size))
+                if fin && data.len() > size =>
+            {
+                WsMessage::Fragmented(data, opcode, size)
+            }
+            (message, _) => message,
+        };
+        let (frames, total_bytes) = build_outbound_frames(message, compress, fin)?;
+        self.dispatch(frames, total_bytes, wait).await
+    }
+
+    /// Wait for both the Rust FIFO and native buffer to empty.
+    pub async fn flush(&self) -> Result<(), WsError> {
+        let _admission = self.admission.lock().await;
+        self.dispatch(VecDeque::new(), 0, true).await
+    }
+
+    /// One loop round trip, without waiting for capacity.
+    pub async fn try_send(&self, message: WsMessage) -> Result<(), WsError> {
+        let limit = self.max_backpressure;
+        let _admission = self
+            .admission
+            .try_lock()
+            .map_err(|_| WsError::BackpressureLimit { limit })?;
+        if let WsMessage::Close(code, reason) = message {
+            return self.close(code, reason.as_deref()).await;
+        }
+        if message.payload_len() > limit {
+            return Err(WsError::BackpressureLimit { limit });
+        }
+        self.send_inner(message, false, true, false).await
+    }
+
+    /// Stream binary chunks, preserving exclusive message order through FIN.
+    pub async fn send_stream(
+        &self,
+        mut chunks: mpsc::Receiver<bytes::Bytes>,
+    ) -> Result<(), WsError> {
+        let _admission = self.admission.lock().await;
+        let mut guard = StreamGuard {
+            sender: self,
+            started: false,
+        };
+        loop {
+            let notification = self.drain_notify.notified();
+            tokio::pin!(notification);
+            notification.as_mut().enable();
+            if !self.is_open() {
+                return Err(WsError::Closed);
+            }
+            let chunk = tokio::select! {
+                chunk = chunks.recv() => match chunk { Some(chunk) => chunk, None => break },
+                _ = notification => continue,
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            if chunk.len() > self.max_backpressure {
+                return Err(WsError::BackpressureLimit {
+                    limit: self.max_backpressure,
+                });
+            }
+            let opcode = if guard.started {
+                Opcode::Continuation
+            } else {
+                Opcode::Binary
+            };
+            let len = chunk.len();
+            let frame = OutboundFrame {
+                payload: chunk,
+                split: None,
+                opcode,
+                compress: false,
+                fin: false,
+            };
+            guard.started = true;
+            self.dispatch(VecDeque::from([frame]), len, true).await?;
+        }
+        let opcode = if guard.started {
+            Opcode::Continuation
+        } else {
+            Opcode::Binary
+        };
+        self.send_inner(WsMessage::Message(Vec::new(), opcode), false, true, true)
+            .await?;
+        guard.started = false;
+        Ok(())
+    }
+
+    async fn dispatch(
+        &self,
+        mut frames: VecDeque<OutboundFrame>,
+        total_bytes: usize,
+        wait: bool,
+    ) -> Result<(), WsError> {
         loop {
             if !self.is_open() {
                 return Err(WsError::Closed);
@@ -746,12 +869,17 @@ impl<const SSL: bool, E: LoopExecutor> WsSender<SSL, E> {
             let ops = Arc::clone(&self.ops);
             let outcome = self
                 .loop_bridge
-                .call(move || ops.try_enqueue_and_flush(frames, total_bytes))
+                .cancellable(move || ops.try_enqueue_and_flush(frames, total_bytes))
                 .await??;
 
             match outcome {
                 TryEnqueueResult::Sent => return Ok(()),
                 TryEnqueueResult::Backpressured(returned_frames) => {
+                    if !wait {
+                        return Err(WsError::BackpressureLimit {
+                            limit: self.max_backpressure,
+                        });
+                    }
                     frames = returned_frames;
                     if !self.is_open() {
                         return Err(WsError::Closed);
@@ -781,9 +909,25 @@ impl<const SSL: bool, E: LoopExecutor> WsSender<SSL, E> {
     }
 }
 
+struct StreamGuard<'a, const SSL: bool, E: LoopExecutor> {
+    sender: &'a WsSender<SSL, E>,
+    started: bool,
+}
+impl<const SSL: bool, E: LoopExecutor> Drop for StreamGuard<'_, SSL, E> {
+    fn drop(&mut self) {
+        if self.started {
+            let ops = self.sender.ops.clone();
+            let _ = self.sender.loop_bridge.defer(move || {
+                let _ = ops.close_socket(1011, None);
+            });
+        }
+    }
+}
+
 /// Async receiver half of a [`WebSocketSession`].
 #[derive(Debug)]
 pub struct WsReceiver {
+    inbound_bytes: Option<Arc<AtomicUsize>>,
     inbound_rx: mpsc::Receiver<WsMessage>,
 }
 
@@ -791,7 +935,13 @@ impl WsReceiver {
     /// Receives the next inbound [`WsMessage`], or `None` once the session has
     /// closed and all buffered messages have been consumed.
     pub async fn recv(&mut self) -> Option<WsMessage> {
-        self.inbound_rx.recv().await
+        let message = self.inbound_rx.recv().await?;
+        if let Some(bytes) = &self.inbound_bytes {
+            if !message.is_close() {
+                bytes.fetch_sub(message.payload_len(), Ordering::AcqRel);
+            }
+        }
+        Some(message)
     }
 }
 
@@ -801,7 +951,7 @@ impl WsReceiver {
 /// [`WsSender`], plus access to shared application data and per-connection
 /// upgrade data.
 pub struct WebSocketSession<const SSL: bool, E: LoopExecutor = UwsLoopAdapter> {
-    sender: WsSender<SSL, E>,
+    pub(crate) sender: WsSender<SSL, E>,
     receiver: WsReceiver,
     global_data_storage: SharedDataStorage,
     per_connection_data_storage: SharedDataStorage,
@@ -816,6 +966,8 @@ impl<const SSL: bool, E: LoopExecutor> fmt::Debug for WebSocketSession<SSL, E> {
 }
 
 pub(crate) struct SessionInit {
+    inbound_bytes: Option<Arc<AtomicUsize>>,
+    fragment_size: Option<usize>,
     inbound_rx: mpsc::Receiver<WsMessage>,
     is_open: Arc<AtomicBool>,
     drain_notify: Arc<Notify>,
@@ -840,10 +992,13 @@ impl<const SSL: bool> WebSocketSession<SSL, UwsLoopAdapter> {
                 is_open: init.is_open,
                 drain_notify: init.drain_notify,
                 max_backpressure: init.max_backpressure,
+                admission: Arc::default(),
+                fragment_size: init.fragment_size,
                 ops,
             },
             receiver: WsReceiver {
                 inbound_rx: init.inbound_rx,
+                inbound_bytes: init.inbound_bytes,
             },
             global_data_storage: init.global_data_storage,
             per_connection_data_storage: init.per_connection_data_storage,
@@ -864,10 +1019,13 @@ impl<const SSL: bool, E: LoopExecutor> WebSocketSession<SSL, E> {
                 is_open: init.is_open,
                 drain_notify: init.drain_notify,
                 max_backpressure: init.max_backpressure,
+                admission: Arc::default(),
+                fragment_size: init.fragment_size,
                 ops,
             },
             receiver: WsReceiver {
                 inbound_rx: init.inbound_rx,
+                inbound_bytes: init.inbound_bytes,
             },
             global_data_storage: init.global_data_storage,
             per_connection_data_storage: init.per_connection_data_storage,
@@ -907,12 +1065,12 @@ impl<const SSL: bool, E: LoopExecutor> WebSocketSession<SSL, E> {
     }
 
     /// Looks up shared application state registered via `App::data`.
-    pub fn data<T: Send + Sync + Clone + 'static>(&self) -> Option<&T> {
+    pub fn data<T: Send + Sync + 'static>(&self) -> Option<&T> {
         self.global_data_storage.as_ref().get_data::<T>()
     }
 
     /// Looks up per-connection state attached during `WsUpgrade::upgrade`.
-    pub fn connection_data<T: Send + Sync + Clone + 'static>(&self) -> Option<&T> {
+    pub fn connection_data<T: Send + Sync + 'static>(&self) -> Option<&T> {
         self.per_connection_data_storage.as_ref().get_data::<T>()
     }
 
@@ -931,6 +1089,7 @@ pub(crate) fn build_ws_behavior<const SSL: bool, H, R, U>(
     loop_bridge: EventLoopBridge<UwsLoopAdapter>,
     handler: H,
     upgrade_hook: U,
+    runtime: Option<Arc<crate::builder::Runtime>>,
     global_data_storage: SharedDataStorage,
 ) -> NativeWebSocketBehavior<SSL, WsLoopState<SSL>>
 where
@@ -939,6 +1098,8 @@ where
     R: Future<Output = ()> + 'static + Send,
 {
     let max_backpressure = settings.max_backpressure as usize;
+    let inbound_limit = settings.max_inbound_bytes;
+    let fragment_size = settings.fragment_size;
     let inbound_channel_capacity = settings.inbound_channel_capacity.max(1);
     let loop_bridge_upgrade = loop_bridge.clone();
     let loop_bridge_open = loop_bridge;
@@ -953,7 +1114,9 @@ where
         send_pings_automatically: settings.send_pings_automatically,
         max_lifetime: settings.max_lifetime,
         upgrade: Some(Box::new(
-            move |res: HttpResponseStruct<SSL>, mut req: SyncHttpRequest, ctx: UpgradeContext| {
+            move |res: HttpResponseStruct<SSL>,
+                  mut req: SyncHttpRequest,
+                  ctx: UpgradeContext<SSL, WsLoopState<SSL>>| {
                 let req = HttpRequest::from(&mut req);
                 let upgrade = WsUpgrade::<SSL>::from_native(
                     res,
@@ -967,42 +1130,63 @@ where
                 upgrade_hook(upgrade);
             },
         )),
-        open: Some(Box::new(move |ws: WebSocketStruct<SSL, WsLoopState<SSL>>| {
-            let handler = handler.clone();
-            let loop_bridge = loop_bridge_open.clone();
-            let ws_token = LoopHandleStore::insert(ws);
+        open: Some(Box::new(
+            move |ws: WebSocketStruct<SSL, WsLoopState<SSL>>| {
+                let admission = if let Some(rt) = &runtime {
+                    let Some(permit) = rt.admit_ws(inbound_limit.saturating_add(max_backpressure))
+                    else {
+                        ws.end(1013, Some("Server busy"));
+                        return;
+                    };
+                    Some(permit)
+                } else {
+                    None
+                };
+                let handler = handler.clone();
+                let loop_bridge = loop_bridge_open.clone();
+                let ws_token = LoopHandleStore::insert(ws);
 
-            let session_init = LoopHandleStore::with_mut(ws_token, |ws| {
-                let state = ws.user_data_mut()?;
-                state.ws_token = Some(ws_token);
-                let inbound_rx = state.inbound_rx.take()?;
-                Some(SessionInit {
-                    inbound_rx,
-                    is_open: Arc::clone(&state.is_open),
-                    drain_notify: Arc::clone(&state.drain_notify),
-                    max_backpressure: state.outbound.borrow().max_backpressure(),
-                    global_data_storage: Arc::clone(&state.shared_data_storage),
-                    per_connection_data_storage: Arc::clone(&state.custom_user_data),
+                let session_init = LoopHandleStore::with_mut(ws_token, |ws| {
+                    ws.with_user_data_mut(|state| {
+                        state.reservation = admission.as_ref().map(|(slot, _)| slot.clone());
+                        state.ws_token = Some(ws_token);
+                        state.inbound_limit = inbound_limit;
+                        let inbound_rx = state.inbound_rx.take()?;
+                        Some(SessionInit {
+                            inbound_bytes: Some(state.inbound_bytes.clone()),
+                            fragment_size,
+                            inbound_rx,
+                            is_open: Arc::clone(&state.is_open),
+                            drain_notify: Arc::clone(&state.drain_notify),
+                            max_backpressure: state.outbound.borrow().max_backpressure(),
+                            global_data_storage: Arc::clone(&state.shared_data_storage),
+                            per_connection_data_storage: Arc::clone(&state.custom_user_data),
+                        })
+                    })
+                    .ok()
+                    .flatten()
+                    .flatten()
                 })
-            })
-            .flatten();
+                .flatten();
 
-            let Some(session_init) = session_init else {
-                log::error!(
-                    "[async_uws] Missing WsLoopState on WebSocket open; closing session"
-                );
-                if let Some(ws) = LoopHandleStore::remove(ws_token) {
-                    ws.end(1011, Some("Internal Server Error"));
-                }
-                return;
-            };
+                let Some(session_init) = session_init else {
+                    tracing::error!(
+                        "[async_uws] Missing WsLoopState on WebSocket open; closing session"
+                    );
+                    if let Some(ws) = LoopHandleStore::remove(ws_token) {
+                        ws.end(1011, Some("Internal Server Error"));
+                    }
+                    return;
+                };
 
-            let session = WebSocketSession::from_native(ws_token, loop_bridge, session_init);
+                let session = WebSocketSession::from_native(ws_token, loop_bridge, session_init);
 
-            tokio::spawn(async move {
-                handler(session).await;
-            });
-        })),
+                tokio::spawn(async move {
+                    let _admission = admission;
+                    handler(session).await;
+                });
+            },
+        )),
         message: Some(Box::new(on_message::<SSL>)),
         ping: Some(Box::new(on_ping::<SSL>)),
         pong: Some(Box::new(on_pong::<SSL>)),
@@ -1016,9 +1200,29 @@ fn dispatch_native_inbound<const SSL: bool>(
     ws: &mut WebSocketStruct<SSL, WsLoopState<SSL>>,
     msg: WsMessage,
 ) {
-    let Some(inbound_tx) = ws.user_data().map(|s| s.inbound_tx.clone()) else {
+    let Some((inbound_tx, bytes, limit)) = ws
+        .with_user_data(|s| {
+            (
+                s.inbound_tx.clone(),
+                s.inbound_bytes.clone(),
+                s.inbound_limit,
+            )
+        })
+        .ok()
+        .flatten()
+    else {
         return;
     };
+    let len = msg.payload_len();
+    if bytes
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            n.checked_add(len).filter(|v| *v <= limit)
+        })
+        .is_err()
+    {
+        ws.end(1013, Some("Inbound byte limit"));
+        return;
+    }
     let mut transport = NativeSocketTransport(ws);
     dispatch_inbound_message(&inbound_tx, &mut transport, msg);
 }
@@ -1046,32 +1250,31 @@ fn on_pong<const SSL: bool>(
 }
 
 fn on_drain<const SSL: bool>(mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>) {
-    let Some(outbound) = ws.user_data().map(|s| Rc::clone(&s.outbound)) else {
+    let Some(outbound) = ws.with_user_data(|s| Rc::clone(&s.outbound)).ok().flatten() else {
         return;
     };
     let mut transport = NativeSocketTransport(&mut ws);
     let result = outbound.borrow_mut().flush(&mut transport);
     if let Err(err) = result {
-        log::debug!("[async_uws] Error flushing WebSocket outbound queue on drain: {err}");
+        tracing::debug!("[async_uws] Error flushing WebSocket outbound queue on drain: {err}");
     }
 }
 
 fn on_close<const SSL: bool>(
-    mut ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
+    ws: WebSocketStruct<SSL, WsLoopState<SSL>>,
     code: i32,
     reason: Option<&str>,
 ) {
-    let Some(state) = ws.user_data_mut() else {
-        return;
-    };
-    state.is_open.store(false, Ordering::Release);
-    state.outbound.borrow_mut().mark_closed();
-    if let Some(ws_token) = state.ws_token.take() {
-        let _ = LoopHandleStore::remove(ws_token);
-    }
-    let _ = state
-        .inbound_tx
-        .try_send(WsMessage::Close(code, reason.map(String::from)));
+    let _ = ws.with_user_data_mut(|state| {
+        state.is_open.store(false, Ordering::Release);
+        state.outbound.borrow_mut().mark_closed();
+        if let Some(ws_token) = state.ws_token.take() {
+            let _ = LoopHandleStore::remove(ws_token);
+        }
+        let _ = state
+            .inbound_tx
+            .try_send(WsMessage::Close(code, reason.map(String::from)));
+    });
 }
 
 fn on_subscription<const SSL: bool>(
@@ -1080,7 +1283,7 @@ fn on_subscription<const SSL: bool>(
     new_count: i32,
     old_count: i32,
 ) {
-    log::debug!(
+    tracing::debug!(
         "[async_uws] WebSocket subscription changed for topic '{topic}': {old_count} -> {new_count}"
     );
 }
@@ -1103,7 +1306,7 @@ mod tests {
         fin: bool,
     }
 
-    /// In-process fake [`SocketTransport`] modeling `uWebSockets` `SendStatus`
+    /// In-process fake `SocketTransport` modeling `uWebSockets` `SendStatus`
     /// semantics without any C++ sockets.
     struct FakeSocketTransport {
         sent: Vec<RecordedFrame>,
@@ -1124,7 +1327,9 @@ mod tests {
             }
         }
 
-        fn with_script(scripted: impl IntoIterator<Item = Result<NativeSendStatus, UwsError>>) -> Self {
+        fn with_script(
+            scripted: impl IntoIterator<Item = Result<NativeSendStatus, UwsError>>,
+        ) -> Self {
             Self {
                 sent: Vec::new(),
                 buffered_bytes: 0,
@@ -1216,6 +1421,23 @@ mod tests {
     // ---- Fragmenter tests ----
 
     #[test]
+    fn lazy_cursor_preserves_arbitrary_utf8() {
+        use proptest::prelude::*;
+        proptest!(|(s in ".{0,120}", size in 1usize..32)| {
+            let mut cursor = OutboundFrame::fragmented(s.as_bytes().to_vec(), Opcode::Text, size, false).unwrap();
+            let mut actual = Vec::new();
+            while !cursor.payload.is_empty() {
+                let len = cursor.next_len();
+                prop_assert!(len > 0 && len <= size.max(4));
+                prop_assert!(std::str::from_utf8(&cursor.payload[..len]).is_ok());
+                actual.extend_from_slice(&cursor.payload[..len]);
+                cursor.advance(len);
+            }
+            prop_assert_eq!(actual, s.as_bytes());
+        });
+    }
+
+    #[test]
     fn fragmenter_rejects_zero_chunk_size() {
         assert_eq!(
             Fragmenter::fragment(b"hello".to_vec(), Opcode::Text, 0, false),
@@ -1234,7 +1456,8 @@ mod tests {
         assert_eq!(
             frames[0],
             OutboundFrame {
-                payload: vec![],
+                payload: (vec![]).into(),
+                split: None,
                 opcode: Opcode::Text,
                 compress: true,
                 fin: true,
@@ -1252,15 +1475,15 @@ mod tests {
         let frames = Fragmenter::fragment(b"abcdefgh".to_vec(), Opcode::Text, 3, false).unwrap();
         assert_eq!(frames.len(), 3);
 
-        assert_eq!(frames[0].payload, b"abc");
+        assert_eq!(frames[0].payload.as_ref(), b"abc");
         assert_eq!(frames[0].opcode, Opcode::Text);
         assert!(!frames[0].fin);
 
-        assert_eq!(frames[1].payload, b"def");
+        assert_eq!(frames[1].payload.as_ref(), b"def");
         assert_eq!(frames[1].opcode, Opcode::Continuation);
         assert!(!frames[1].fin);
 
-        assert_eq!(frames[2].payload, b"gh");
+        assert_eq!(frames[2].payload.as_ref(), b"gh");
         assert_eq!(frames[2].opcode, Opcode::Continuation);
         assert!(frames[2].fin);
     }
@@ -1403,7 +1626,11 @@ mod tests {
         assert_eq!(queue.queued_bytes(), 0);
 
         // Verify exact FIFO order, zero duplicates, zero lost chunks.
-        let payloads: Vec<&[u8]> = transport.sent.iter().map(|f| f.payload.as_slice()).collect();
+        let payloads: Vec<&[u8]> = transport
+            .sent
+            .iter()
+            .map(|f| f.payload.as_slice())
+            .collect();
         assert_eq!(
             payloads,
             vec![
@@ -1436,19 +1663,22 @@ mod tests {
         ]);
 
         let f1 = OutboundFrame {
-            payload: b"first".to_vec(),
+            payload: (b"first".to_vec()).into(),
+            split: None,
             opcode: Opcode::Text,
             compress: false,
             fin: true,
         };
         let f2 = OutboundFrame {
-            payload: b"second".to_vec(),
+            payload: (b"second".to_vec()).into(),
+            split: None,
             opcode: Opcode::Text,
             compress: false,
             fin: true,
         };
         let f3 = OutboundFrame {
-            payload: b"third".to_vec(),
+            payload: (b"third".to_vec()).into(),
+            split: None,
             opcode: Opcode::Binary,
             compress: false,
             fin: true,
@@ -1470,7 +1700,11 @@ mod tests {
         queue.flush(&mut transport).unwrap();
 
         assert!(queue.is_empty());
-        let payloads: Vec<&[u8]> = transport.sent.iter().map(|f| f.payload.as_slice()).collect();
+        let payloads: Vec<&[u8]> = transport
+            .sent
+            .iter()
+            .map(|f| f.payload.as_slice())
+            .collect();
         assert_eq!(
             payloads,
             vec![
@@ -1501,7 +1735,8 @@ mod tests {
         ]);
 
         let frame = OutboundFrame {
-            payload: b"hello".to_vec(),
+            payload: (b"hello".to_vec()).into(),
+            split: None,
             opcode: Opcode::Text,
             compress: false,
             fin: true,
@@ -1536,7 +1771,8 @@ mod tests {
             let mut guard = shared.lock().unwrap();
             let (queue, transport) = &mut *guard;
             let f1 = OutboundFrame {
-                payload: vec![b'x'; 10],
+                payload: (vec![b'x'; 10]).into(),
+                split: None,
                 opcode: Opcode::Binary,
                 compress: false,
                 fin: true,
@@ -1557,7 +1793,8 @@ mod tests {
                     }
                     if queue.can_accept(5, transport.buffered_amount()) {
                         let f2 = OutboundFrame {
-                            payload: vec![b'y'; 5],
+                            payload: (vec![b'y'; 5]).into(),
+                            split: None,
                             opcode: Opcode::Binary,
                             compress: false,
                             fin: true,
@@ -1603,7 +1840,8 @@ mod tests {
             let mut guard = shared.lock().unwrap();
             let (queue, transport) = &mut *guard;
             let f1 = OutboundFrame {
-                payload: vec![b'a'; 10],
+                payload: (vec![b'a'; 10]).into(),
+                split: None,
                 opcode: Opcode::Binary,
                 compress: false,
                 fin: true,
@@ -1623,7 +1861,8 @@ mod tests {
                     }
                     if queue.can_accept(4, transport.buffered_amount()) {
                         let f2 = OutboundFrame {
-                            payload: vec![b'b'; 4],
+                            payload: (vec![b'b'; 4]).into(),
+                            split: None,
                             opcode: Opcode::Binary,
                             compress: false,
                             fin: true,
@@ -1674,6 +1913,15 @@ mod tests {
             let (queue, transport) = &mut *guard;
             if queue.is_closed() {
                 return Err(WsError::Closed);
+            }
+            if frames.is_empty() {
+                return Ok(
+                    if queue.queue.is_empty() && transport.buffered_amount() == 0 {
+                        TryEnqueueResult::Sent
+                    } else {
+                        TryEnqueueResult::Backpressured(frames)
+                    },
+                );
             }
             if !queue.can_accept(total_bytes, transport.buffered_amount()) {
                 return Ok(TryEnqueueResult::Backpressured(frames));
@@ -1729,6 +1977,8 @@ mod tests {
         let session = WebSocketSession::with_ops(
             EventLoopBridge::from_arc(executor),
             SessionInit {
+                inbound_bytes: None,
+                fragment_size: None,
                 inbound_rx,
                 is_open: Arc::clone(&is_open),
                 drain_notify,
@@ -1750,12 +2000,8 @@ mod tests {
     #[tokio::test]
     async fn web_socket_session_send_recv_data_and_zero_spawn_split() {
         let executor = Arc::new(TestLoopExecutor::eager());
-        let mut fixture = make_session_fixture(
-            Arc::clone(&executor),
-            1024,
-            8,
-            FakeSocketTransport::new(),
-        );
+        let mut fixture =
+            make_session_fixture(Arc::clone(&executor), 1024, 8, FakeSocketTransport::new());
 
         assert!(fixture.session.is_open());
         assert_eq!(
@@ -1802,7 +2048,10 @@ mod tests {
         // Close via WsSender.
         sender.close(1000, Some("normal")).await.unwrap();
         assert!(!sender.is_open());
-        assert_eq!(sender_clone.send("after-close".into()).await, Err(WsError::Closed));
+        assert_eq!(
+            sender_clone.send("after-close".into()).await,
+            Err(WsError::Closed)
+        );
 
         let guard = fixture.state.lock().unwrap();
         let payloads: Vec<(&[u8], Opcode, bool)> = guard
@@ -1893,14 +2142,17 @@ mod tests {
     #[tokio::test]
     async fn ws_sender_rejects_oversized_single_message_immediately() {
         let executor = Arc::new(TestLoopExecutor::eager());
-        let fixture = make_session_fixture(
-            Arc::clone(&executor),
-            16,
-            8,
-            FakeSocketTransport::new(),
-        );
+        let fixture =
+            make_session_fixture(Arc::clone(&executor), 16, 8, FakeSocketTransport::new());
         let (sender, _receiver) = fixture.session.split();
 
+        // A zero fragment size would fail in the fragmenter if admission ran too late.
+        assert_eq!(
+            sender
+                .send(WsMessage::Fragmented(vec![0; 17], Opcode::Binary, 0))
+                .await,
+            Err(WsError::BackpressureLimit { limit: 16 })
+        );
         let err = sender.send(vec![b'z'; 17].into()).await.unwrap_err();
         assert_eq!(err, WsError::BackpressureLimit { limit: 16 });
         assert!(fixture.state.lock().unwrap().1.sent.is_empty());
@@ -1924,7 +2176,10 @@ mod tests {
         );
 
         // Already-buffered messages remain intact in FIFO order.
-        let mut receiver = WsReceiver { inbound_rx };
+        let mut receiver = WsReceiver {
+            inbound_rx,
+            inbound_bytes: None,
+        };
         assert_eq!(receiver.recv().await, Some("msg-1".into()));
         assert_eq!(receiver.recv().await, Some("msg-2".into()));
         drop(inbound_tx);

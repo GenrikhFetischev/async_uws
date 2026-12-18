@@ -4,12 +4,12 @@
 //!
 //! - [`LoopExecutor`] — the seam abstracting how closures are scheduled onto the
 //!   Event Loop, implemented by [`UwsLoopAdapter`] in production (guarded by an
-//!   [`RwLock`] liveness gate) and [`TestLoopExecutor`] in tests.
-//! - [`EventLoopBridge`] — a cheaply cloneable handle that schedules fire-and-forget
-//!   closures ([`EventLoopBridge::defer`]) or awaits typed results
-//!   ([`EventLoopBridge::call`]) via `tokio::sync::oneshot` with zero lost-wakeup
+//!   [`RwLock`] liveness gate) and `TestLoopExecutor` in tests.
+//! - `EventLoopBridge` — a cheaply cloneable handle that schedules fire-and-forget
+//!   closures (`EventLoopBridge::defer`) or awaits typed results
+//!   (`EventLoopBridge::call`) via `tokio::sync::oneshot` with zero lost-wakeup
 //!   races and zero `tokio::spawn` overhead.
-//! - [`LoopSlab`], [`LoopToken`], and [`LoopHandleStore`] — a loop-thread
+//! - `LoopSlab`, `LoopToken`, and `LoopHandleStore` — a loop-thread
 //!   generational slab that stores `!Send + !Sync` native handles on the owning
 //!   Event Loop thread and exposes `Copy + Send + Sync` tokens to async Tokio
 //!   tasks without a single line of `unsafe`.
@@ -26,10 +26,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::sync::oneshot;
 use uwebsockets_rs::app::NativeApp;
-use uwebsockets_rs::listen_socket::{listen_socket_close, ListenSocket};
+use uwebsockets_rs::listen_socket::ListenSocket;
 use uwebsockets_rs::uws_loop::UwsLoop;
 
-/// Errors returned when dispatching work to the Event Loop via [`EventLoopBridge`].
+/// Errors returned when dispatching work to the Event Loop via `EventLoopBridge`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopError {
     /// The Event Loop has been closed or shut down before the closure could run.
@@ -91,17 +91,18 @@ impl LoopExecutor for UwsLoopAdapter {
         if *closed {
             return Err(LoopError::Closed);
         }
-        let uws_loop = self.uws_loop;
+        let uws_loop = self.uws_loop.clone();
         // Hold the read lock across `uws_loop.defer` so `mark_closed()` (write lock)
         // waits for any in-flight native defer call before teardown proceeds.
-        self.uws_loop.defer(move || {
-            debug_assert!(
-                uws_loop.is_on_loop_thread(),
-                "deferred callback executed off the owning Event Loop thread"
-            );
-            f();
-        });
-        Ok(())
+        self.uws_loop
+            .defer(move || {
+                debug_assert!(
+                    uws_loop.is_on_loop_thread(),
+                    "deferred callback executed off the owning Event Loop thread"
+                );
+                f();
+            })
+            .map_err(|_| LoopError::Closed)
     }
 
     fn mark_closed(&self) {
@@ -114,7 +115,7 @@ impl LoopExecutor for UwsLoopAdapter {
     }
 }
 
-/// Execution mode for [`TestLoopExecutor`].
+/// Execution mode for `TestLoopExecutor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TestExecutorMode {
     /// Runs each deferred closure synchronously inside [`LoopExecutor::defer`].
@@ -230,6 +231,7 @@ impl LoopExecutor for TestLoopExecutor {
 /// Bridge for scheduling work from arbitrary Tokio threads onto the owning
 /// Event Loop and awaiting typed results.
 pub(crate) struct EventLoopBridge<E: LoopExecutor = UwsLoopAdapter> {
+    pending: Arc<tokio::sync::Semaphore>,
     executor: Arc<E>,
 }
 
@@ -237,6 +239,7 @@ impl<E: LoopExecutor> Clone for EventLoopBridge<E> {
     fn clone(&self) -> Self {
         Self {
             executor: Arc::clone(&self.executor),
+            pending: self.pending.clone(),
         }
     }
 }
@@ -261,13 +264,22 @@ impl<E: LoopExecutor> EventLoopBridge<E> {
     pub(crate) fn new(executor: E) -> Self {
         Self {
             executor: Arc::new(executor),
+            pending: Arc::new(tokio::sync::Semaphore::new(4096)),
         }
     }
 
     /// Creates a bridge sharing an existing `Arc<E>`.
     #[cfg(test)]
     pub(crate) fn from_arc(executor: Arc<E>) -> Self {
-        Self { executor }
+        Self {
+            executor,
+            pending: Arc::new(tokio::sync::Semaphore::new(4096)),
+        }
+    }
+
+    /// Configure before installing routes. Cleanup via defer bypasses this queue.
+    pub(crate) fn set_limit(&mut self, limit: usize) {
+        self.pending = Arc::new(tokio::sync::Semaphore::new(limit));
     }
 
     /// Schedules a fire-and-forget closure on the Event Loop without spawning a
@@ -277,28 +289,25 @@ impl<E: LoopExecutor> EventLoopBridge<E> {
     }
 
     /// Schedules closing the native application identified by `app_token` on
-    /// the Event Loop thread, removing it from [`LoopHandleStore`] first.
-    pub(crate) fn close_app<const SSL: bool>(
-        &self,
-        app_token: LoopToken<NativeApp>,
-    ) -> Result<(), LoopError> {
+    /// the Event Loop thread, removing it from `LoopHandleStore` first.
+    pub(crate) fn close_app(&self, app_token: LoopToken<NativeApp>) -> Result<(), LoopError> {
         self.defer(move || {
             if let Some(app) = LoopHandleStore::remove(app_token) {
-                app.close::<SSL>();
+                let _ = app.close();
             }
         })
     }
 
     /// Schedules closing the listen socket identified by `socket_token` on the
-    /// Event Loop thread, removing it from [`LoopHandleStore`] first.
+    /// Event Loop thread, removing it from `LoopHandleStore` first.
     #[allow(dead_code)]
-    pub(crate) fn close_listen_socket<const SSL: bool>(
+    pub(crate) fn close_listen_socket(
         &self,
         socket_token: LoopToken<ListenSocket>,
     ) -> Result<(), LoopError> {
         self.defer(move || {
             if let Some(socket) = LoopHandleStore::remove(socket_token) {
-                listen_socket_close::<SSL>(socket);
+                socket.close();
             }
         })
     }
@@ -314,9 +323,34 @@ impl<E: LoopExecutor> EventLoopBridge<E> {
         &self,
         f: impl FnOnce() -> R + Send + 'static,
     ) -> Result<R, LoopError> {
+        self.dispatch_call(f, false).await
+    }
+
+    pub(crate) async fn cancellable<R: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R, LoopError> {
+        self.dispatch_call(f, true).await
+    }
+
+    async fn dispatch_call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> R + Send + 'static,
+        optional: bool,
+    ) -> Result<R, LoopError> {
+        let permit = self
+            .pending
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| LoopError::Closed)?;
         let (tx, rx) = oneshot::channel::<Result<R, LoopError>>();
 
         self.executor.defer(Box::new(move || {
+            let _permit = permit;
+            if optional && tx.is_closed() {
+                return;
+            }
             let outcome = catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
                 log_caught_panic(&payload);
                 LoopError::Panicked
@@ -334,6 +368,7 @@ impl<E: LoopExecutor> EventLoopBridge<E> {
 
     /// Marks the Event Loop as closed, preventing further dispatches.
     pub(crate) fn mark_closed(&self) {
+        self.pending.close();
         self.executor.mark_closed();
     }
 
@@ -350,14 +385,8 @@ fn run_with_panic_containment(f: Box<dyn FnOnce() + Send + 'static>) {
     }
 }
 
-fn log_caught_panic(payload: &Box<dyn Any + Send>) {
-    if let Some(msg) = payload.downcast_ref::<&str>() {
-        log::error!("async_uws: panic in EventLoopBridge deferred closure: {msg}");
-    } else if let Some(msg) = payload.downcast_ref::<String>() {
-        log::error!("async_uws: panic in EventLoopBridge deferred closure: {msg}");
-    } else {
-        log::error!("async_uws: panic in EventLoopBridge deferred closure (non-string payload)");
-    }
+fn log_caught_panic(_: &Box<dyn Any + Send>) {
+    tracing::error!("async_uws: panic in EventLoopBridge deferred closure");
 }
 
 // ---------------------------------------------------------------------------
@@ -410,6 +439,13 @@ impl<T> fmt::Debug for LoopToken<T> {
 
 #[allow(dead_code)]
 impl<T> LoopToken<T> {
+    fn stored(self) -> LoopToken<Rc<RefCell<T>>> {
+        LoopToken {
+            index: self.index,
+            generation: self.generation,
+            _marker: PhantomData,
+        }
+    }
     pub(crate) fn index(&self) -> usize {
         self.index
     }
@@ -417,6 +453,13 @@ impl<T> LoopToken<T> {
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
+}
+
+// A fresh identity survives registry resets and prevents tokens from another
+// event loop from addressing a same-index slot.
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 struct Slot<T> {
@@ -427,7 +470,7 @@ struct Slot<T> {
 /// Generational slab living on the Event Loop thread (`!Send + !Sync`).
 ///
 /// Vacated slots are tracked in a free-list and have their generation counter
-/// incremented on removal so stale [`LoopToken`]s never alias a reused slot.
+/// incremented on removal so stale `LoopToken`s never alias a reused slot.
 pub(crate) struct LoopSlab<T> {
     slots: Vec<Slot<T>>,
     free_list: Vec<usize>,
@@ -454,7 +497,7 @@ impl<T> LoopSlab<T> {
         }
     }
 
-    /// Inserts `value` into the slab and returns a generational [`LoopToken`].
+    /// Inserts `value` into the slab and returns a generational `LoopToken`.
     pub(crate) fn insert(&mut self, value: T) -> LoopToken<T> {
         let (index, generation) = if let Some(index) = self.free_list.pop() {
             let slot = &mut self.slots[index];
@@ -463,7 +506,7 @@ impl<T> LoopSlab<T> {
             (index, slot.generation)
         } else {
             let index = self.slots.len();
-            let generation = 1;
+            let generation = next_generation();
             self.slots.push(Slot {
                 generation,
                 value: Some(value),
@@ -509,7 +552,7 @@ impl<T> LoopSlab<T> {
             return None;
         }
         let value = slot.value.take()?;
-        slot.generation = slot.generation.wrapping_add(1);
+        slot.generation = next_generation();
         self.free_list.push(token.index);
         self.len -= 1;
         Some(value)
@@ -530,11 +573,24 @@ impl<T> LoopSlab<T> {
     pub(crate) fn clear(&mut self) {
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if slot.value.take().is_some() {
-                slot.generation = slot.generation.wrapping_add(1);
+                slot.generation = next_generation();
                 self.free_list.push(index);
             }
         }
         self.len = 0;
+    }
+}
+
+type HandleMap = HashMap<TypeId, Rc<RefCell<dyn Any>>>;
+
+/// The native loop dispatches callbacks on this thread. Install a fresh
+/// store for its lifetime and restore the caller's store even during unwinding.
+pub(crate) struct LoopScope(HandleMap);
+
+impl Drop for LoopScope {
+    fn drop(&mut self) {
+        let retired = LOOP_HANDLE_SLABS.replace(std::mem::take(&mut self.0));
+        drop(retired);
     }
 }
 
@@ -543,7 +599,7 @@ thread_local! {
     /// `RefCell<LoopSlab<T>>`. Cloning the inner `Rc` before borrowing drops
     /// the outer map borrow immediately so callbacks operating on one handle
     /// type can re-entrantly access a different handle type without panicking.
-    static LOOP_HANDLE_SLABS: RefCell<HashMap<TypeId, Rc<RefCell<dyn Any>>>> =
+    static LOOP_HANDLE_SLABS: RefCell<HandleMap> =
         RefCell::new(HashMap::new());
 }
 
@@ -563,6 +619,10 @@ fn get_or_init_slab_cell<T: 'static>() -> Rc<RefCell<dyn Any>> {
 pub(crate) struct LoopHandleStore;
 
 impl LoopHandleStore {
+    pub(crate) fn enter() -> LoopScope {
+        LoopScope(LOOP_HANDLE_SLABS.take())
+    }
+
     fn with_slab<T: 'static, R>(f: impl FnOnce(&LoopSlab<T>) -> R) -> R {
         let cell = get_or_init_slab_cell::<T>();
         let any = cell.borrow();
@@ -582,15 +642,22 @@ impl LoopHandleStore {
     }
 
     /// Inserts a thread-affine handle on the current thread and returns its
-    /// [`LoopToken`].
+    /// `LoopToken`.
     pub(crate) fn insert<T: 'static>(value: T) -> LoopToken<T> {
-        Self::with_slab_mut(|slab| slab.insert(value))
+        let token = Self::with_slab_mut(|slab| slab.insert(Rc::new(RefCell::new(value))));
+        LoopToken {
+            index: token.index,
+            generation: token.generation,
+            _marker: PhantomData,
+        }
     }
 
     /// Runs `f` with a shared reference to the handle addressed by `token` on
     /// the current thread, returning `None` if the token is stale or invalid.
     pub(crate) fn with<T: 'static, R>(token: LoopToken<T>, f: impl FnOnce(&T) -> R) -> Option<R> {
-        Self::with_slab(|slab| slab.get(token).map(f))
+        let cell = Self::with_slab(|slab| slab.get(token.stored()).cloned())?;
+        let handle = cell.try_borrow().ok()?;
+        Some(f(&handle))
     }
 
     /// Runs `f` with a mutable reference to the handle addressed by `token` on
@@ -599,26 +666,31 @@ impl LoopHandleStore {
         token: LoopToken<T>,
         f: impl FnOnce(&mut T) -> R,
     ) -> Option<R> {
-        Self::with_slab_mut(|slab| slab.get_mut(token).map(f))
+        let cell = Self::with_slab(|slab| slab.get(token.stored()).cloned())?;
+        let mut handle = cell.try_borrow_mut().ok()?;
+        Some(f(&mut handle))
     }
 
     /// Removes and returns the handle addressed by `token` on the current
     /// thread, immediately invalidating all copies of `token`.
     pub(crate) fn remove<T: 'static>(token: LoopToken<T>) -> Option<T> {
-        Self::with_slab_mut(|slab| slab.remove(token))
+        // Invalidate immediately on reentrant close. If a callback still owns
+        // a borrow it will release the value on exit.
+        let cell = Self::with_slab_mut(|slab| slab.remove(token.stored()))?;
+        Rc::try_unwrap(cell).ok().map(RefCell::into_inner)
     }
 
     /// Returns the number of live handles of type `T` stored on the current thread.
     #[cfg(test)]
     pub(crate) fn len<T: 'static>() -> usize {
-        Self::with_slab::<T, _>(|slab| slab.len())
+        Self::with_slab::<Rc<RefCell<T>>, _>(|slab| slab.len())
     }
 
     /// Drops all live handles of type `T` on the current thread while keeping
     /// generation counters monotonic.
     #[cfg(test)]
     pub(crate) fn clear<T: 'static>() {
-        Self::with_slab_mut::<T, _>(|slab| slab.clear());
+        Self::with_slab_mut::<Rc<RefCell<T>>, _>(|slab| slab.clear());
     }
 
     /// Clears the entire thread-local slab map, dropping all live handles of
@@ -675,6 +747,41 @@ mod tests {
         let bridge = EventLoopBridge::new(TestLoopExecutor::eager());
         let result = bridge.call(|| 42usize).await;
         assert_eq!(result, Ok(42));
+    }
+
+    #[tokio::test]
+    async fn nested_loop_scopes_cannot_resolve_each_others_tokens() {
+        let _outer = LoopHandleStore::enter();
+        let a = LoopHandleStore::insert(1);
+        let b = {
+            let _inner = LoopHandleStore::enter();
+            let b = LoopHandleStore::insert(2);
+            assert_eq!(LoopHandleStore::with(a, |v| *v), None);
+            assert_eq!(LoopHandleStore::with(b, |v| *v), Some(2));
+            b
+        };
+        assert_eq!(LoopHandleStore::with(b, |v| *v), None);
+        assert_eq!(LoopHandleStore::remove(a), Some(1));
+    }
+
+    #[tokio::test]
+    async fn dispatch_budget_survives_cancellation_and_reserves_cleanup() {
+        let executor = Arc::new(TestLoopExecutor::queued());
+        let mut bridge = EventLoopBridge::from_arc(executor.clone());
+        bridge.set_limit(1);
+        let mut first = Box::pin(bridge.cancellable(|| panic!("cancelled")));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        drop(first);
+        let mut second = Box::pin(bridge.call(|| 42));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(executor.pending_count(), 1);
+        bridge.defer(|| {}).unwrap();
+        assert_eq!(executor.pending_count(), 2);
+        executor.run_next();
+        assert!(futures_util::poll!(&mut second).is_pending());
+        executor.run_all();
+        assert_eq!(second.await, Ok(42));
+        assert_eq!(bridge.pending.available_permits(), 1);
     }
 
     #[tokio::test]
@@ -767,7 +874,10 @@ mod tests {
         bridge.mark_closed();
         assert_eq!(executor.drop_pending(), 1);
 
-        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Err(LoopError::Closed)));
+        assert_eq!(
+            fut.as_mut().poll(&mut cx),
+            Poll::Ready(Err(LoopError::Closed))
+        );
     }
 
     #[tokio::test]
@@ -796,6 +906,39 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(executor.run_all(), 1);
         assert_eq!(handle.await.unwrap(), Err(LoopError::Panicked));
+    }
+
+    #[test]
+    fn model_admission_and_shutdown() {
+        // Model the gate protocol independently of the native FFI.
+        loom::model(|| {
+            use loom::sync::{Arc, RwLock};
+            let gate = Arc::new(RwLock::new(false));
+            let dispatch = gate.clone();
+            let caller = loom::thread::spawn(move || {
+                let read = dispatch.read().unwrap();
+                if !*read {
+                    loom::thread::yield_now();
+                    assert!(!*read);
+                }
+            });
+            *gate.write().unwrap() = true;
+            caller.join().unwrap();
+            assert!(*gate.read().unwrap());
+        });
+    }
+
+    #[test]
+    fn nested_remove_invalidates_before_callback_finishes() {
+        let token = LoopHandleStore::insert(41u32);
+        LoopHandleStore::with_mut(token, |v| {
+            assert!(LoopHandleStore::remove(token).is_none());
+            let next = LoopHandleStore::insert(9u32);
+            assert_eq!(LoopHandleStore::remove(next), Some(9));
+            *v += 1;
+        })
+        .unwrap();
+        assert_eq!(LoopHandleStore::with(token, |v| *v), None);
     }
 
     #[test]
@@ -926,18 +1069,15 @@ mod tests {
             _marker: PhantomData,
         };
 
-        assert_eq!(bridge.close_app::<false>(stale_app_token), Ok(()));
-        assert_eq!(bridge.close_listen_socket::<false>(stale_socket_token), Ok(()));
+        assert_eq!(bridge.close_app(stale_app_token), Ok(()));
+        assert_eq!(bridge.close_listen_socket(stale_socket_token), Ok(()));
         assert_eq!(executor.pending_count(), 2);
         assert_eq!(executor.run_all(), 2);
 
         bridge.mark_closed();
+        assert_eq!(bridge.close_app(stale_app_token), Err(LoopError::Closed));
         assert_eq!(
-            bridge.close_app::<false>(stale_app_token),
-            Err(LoopError::Closed)
-        );
-        assert_eq!(
-            bridge.close_listen_socket::<false>(stale_socket_token),
+            bridge.close_listen_socket(stale_socket_token),
             Err(LoopError::Closed)
         );
     }

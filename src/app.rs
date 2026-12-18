@@ -21,12 +21,24 @@ pub type App = AppStruct<false>;
 pub type AppSSL = AppStruct<true>;
 
 pub struct AppStruct<const SSL: bool> {
-    data_storage: Option<DataStorage>,
+    pub(crate) data_storage: Option<DataStorage>,
     global_data_storage: Option<SharedDataStorage>,
-    loop_bridge: EventLoopBridge,
+    pub(crate) runtime: Option<Arc<crate::builder::Runtime>>,
+    pub(crate) loop_bridge: EventLoopBridge,
     native_app: Application<SSL>,
     shutdown_stream: Option<Receiver<()>>,
     max_body_size: usize,
+}
+
+macro_rules! routes {
+    ($($method:ident),*) => {$(
+        pub fn $method<T,W>(&mut self, pattern:&str, handler:T)->&mut Self
+        where T: Fn(HttpExchange<SSL>)->W+Send+Sync+'static, W: Future<Output=()>+Send+'static {
+            let handler = wrap_http_handler(handler,self.loop_bridge.clone(),self.get_shared_data_storage(),self.max_body_size,self.runtime.clone());
+            self.native_app.$method(pattern,handler);
+            self
+        }
+    )*};
 }
 
 impl<const SSL: bool> AppStruct<SSL> {
@@ -40,6 +52,7 @@ impl<const SSL: bool> AppStruct<SSL> {
         Ok(AppStruct {
             data_storage: Some(Default::default()),
             global_data_storage: Default::default(),
+            runtime: None,
             loop_bridge,
             native_app,
             shutdown_stream,
@@ -66,7 +79,7 @@ impl<const SSL: bool> AppStruct<SSL> {
 
     pub fn data<T>(&mut self, data: T) -> &mut Self
     where
-        T: Sync + Send + Clone + 'static,
+        T: Sync + Send + 'static,
     {
         if self.global_data_storage.is_some() {
             panic!("All app.data() methods should be called before routes initialization");
@@ -103,151 +116,27 @@ impl<const SSL: bool> AppStruct<SSL> {
             self.loop_bridge.clone(),
             connection_handler,
             upgrade_hook,
+            self.runtime.clone(),
             self.get_shared_data_storage(),
         );
         self.native_app.ws(pattern, ws_behavior);
         self
     }
 
-    pub fn get<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
-    where
-        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
-        W: Future<Output = ()> + 'static + Send,
-    {
-        let internal_handler = wrap_http_handler(
-            handler,
-            self.loop_bridge.clone(),
-            self.get_shared_data_storage(),
-            self.max_body_size,
-        );
-        self.native_app.get(pattern, internal_handler);
-        self
-    }
-
-    pub fn post<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
-    where
-        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
-        W: Future<Output = ()> + 'static + Send,
-    {
-        let internal_handler = wrap_http_handler(
-            handler,
-            self.loop_bridge.clone(),
-            self.get_shared_data_storage(),
-            self.max_body_size,
-        );
-        self.native_app.post(pattern, internal_handler);
-        self
-    }
-
-    pub fn patch<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
-    where
-        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
-        W: Future<Output = ()> + 'static + Send,
-    {
-        let internal_handler = wrap_http_handler(
-            handler,
-            self.loop_bridge.clone(),
-            self.get_shared_data_storage(),
-            self.max_body_size,
-        );
-        self.native_app.patch(pattern, internal_handler);
-        self
-    }
-
-    pub fn delete<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
-    where
-        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
-        W: Future<Output = ()> + 'static + Send,
-    {
-        let internal_handler = wrap_http_handler(
-            handler,
-            self.loop_bridge.clone(),
-            self.get_shared_data_storage(),
-            self.max_body_size,
-        );
-        self.native_app.delete(pattern, internal_handler);
-        self
-    }
-
-    pub fn options<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
-    where
-        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
-        W: Future<Output = ()> + 'static + Send,
-    {
-        let internal_handler = wrap_http_handler(
-            handler,
-            self.loop_bridge.clone(),
-            self.get_shared_data_storage(),
-            self.max_body_size,
-        );
-        self.native_app.options(pattern, internal_handler);
-        self
-    }
-
-    pub fn put<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
-    where
-        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
-        W: Future<Output = ()> + 'static + Send,
-    {
-        let internal_handler = wrap_http_handler(
-            handler,
-            self.loop_bridge.clone(),
-            self.get_shared_data_storage(),
-            self.max_body_size,
-        );
-        self.native_app.put(pattern, internal_handler);
-        self
-    }
-
-    pub fn trace<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
-    where
-        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
-        W: Future<Output = ()> + 'static + Send,
-    {
-        let internal_handler = wrap_http_handler(
-            handler,
-            self.loop_bridge.clone(),
-            self.get_shared_data_storage(),
-            self.max_body_size,
-        );
-        self.native_app.trace(pattern, internal_handler);
-        self
-    }
-
-    pub fn connect<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
-    where
-        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
-        W: Future<Output = ()> + 'static + Send,
-    {
-        let internal_handler = wrap_http_handler(
-            handler,
-            self.loop_bridge.clone(),
-            self.get_shared_data_storage(),
-            self.max_body_size,
-        );
-        self.native_app.connect(pattern, internal_handler);
-        self
-    }
-
-    pub fn any<T, W>(&mut self, pattern: &str, handler: T) -> &mut Self
-    where
-        T: (Fn(HttpExchange<SSL>) -> W) + 'static + Send + Sync,
-        W: Future<Output = ()> + 'static + Send,
-    {
-        let internal_handler = wrap_http_handler(
-            handler,
-            self.loop_bridge.clone(),
-            self.get_shared_data_storage(),
-            self.max_body_size,
-        );
-        self.native_app.any(pattern, internal_handler);
-        self
-    }
+    routes!(get, post, patch, delete, options, put, trace, connect, any);
 
     pub fn run(&mut self) {
         self.native_app.run();
         self.loop_bridge.mark_closed();
         LoopHandleStore::clear_all();
+    }
+
+    pub(crate) fn listen_addr(
+        &mut self,
+        addr: std::net::SocketAddr,
+        handler: Option<impl FnOnce(Option<ListenSocket>) + Unpin + 'static>,
+    ) {
+        self.native_app.listen_addr(addr, handler);
     }
 
     pub fn listen(
@@ -260,7 +149,7 @@ impl<const SSL: bool> AppStruct<SSL> {
             let loop_bridge = self.loop_bridge.clone();
             tokio::spawn(async move {
                 let _ = shutdown_stream.await;
-                let _ = loop_bridge.close_app::<SSL>(app_token);
+                let _ = loop_bridge.close_app(app_token);
             });
         }
         self.native_app.listen(port as i32, handler);
@@ -273,6 +162,7 @@ pub(crate) fn wrap_http_handler<T, R, const SSL: bool>(
     loop_bridge: EventLoopBridge,
     data_storage: SharedDataStorage,
     max_body_size: usize,
+    runtime: Option<Arc<crate::builder::Runtime>>,
 ) -> Box<dyn Fn(HttpResponseStruct<SSL>, SyncHttpRequest)>
 where
     T: (Fn(HttpExchange<SSL>) -> R) + 'static + Send + Sync,
@@ -285,6 +175,26 @@ where
         let loop_bridge = loop_bridge.clone();
         let handler = Arc::clone(&handler);
 
+        if req
+            .get_header("content-length")
+            .and_then(Result::ok)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some_and(|len| len > max_body_size as u64)
+        {
+            res.write_status("413 Payload Too Large");
+            res.end(None, true);
+            return;
+        }
+        let admission = if let Some(rt) = &runtime {
+            let Some(permit) = rt.admit_http() else {
+                res.write_status("503 Service Unavailable");
+                res.end(None, true);
+                return;
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let async_http_request = HttpRequest::from(&mut req);
         let exchange = HttpExchange::from_native(
             res,
@@ -295,6 +205,7 @@ where
         );
 
         tokio::spawn(async move {
+            let _admission = admission;
             handler(exchange).await;
         });
     };

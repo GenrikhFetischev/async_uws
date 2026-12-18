@@ -27,8 +27,11 @@ pub enum ServerError {
     AppCreation(UwsError),
     /// Spawning the dedicated Event Loop OS thread failed.
     ThreadSpawn(std::io::Error),
+    InvalidConfig(&'static str),
     /// Binding the listen socket on the requested port failed.
-    BindFailed { port: u16 },
+    BindFailed {
+        port: u16,
+    },
     /// The Event Loop thread exited before reporting startup completion.
     StartupFailed,
     /// Coordinating shutdown or joining the Event Loop thread failed.
@@ -41,6 +44,7 @@ impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AppCreation(err) => write!(f, "failed to create uWebSockets app: {err}"),
+            Self::InvalidConfig(msg) => write!(f, "invalid configuration: {msg}"),
             Self::ThreadSpawn(err) => {
                 write!(f, "failed to spawn uWebSockets event loop thread: {err}")
             }
@@ -61,7 +65,8 @@ impl std::error::Error for ServerError {
         match self {
             Self::AppCreation(err) => Some(err),
             Self::ThreadSpawn(err) => Some(err),
-            Self::BindFailed { .. }
+            Self::InvalidConfig(_)
+            | Self::BindFailed { .. }
             | Self::StartupFailed
             | Self::ShutdownFailed
             | Self::ThreadPanicked => None,
@@ -73,13 +78,6 @@ impl From<UwsError> for ServerError {
     fn from(err: UwsError) -> Self {
         Self::AppCreation(err)
     }
-}
-
-struct ReadyServer {
-    port: u16,
-    loop_bridge: EventLoopBridge,
-    app_token: LoopToken<NativeApp>,
-    listen_token: LoopToken<ListenSocket>,
 }
 
 /// Launches a `uWebSockets` Event Loop on a dedicated OS thread.
@@ -101,8 +99,20 @@ impl ServerHarness {
     where
         F: FnOnce(&mut AppStruct<SSL>) + Send + 'static,
     {
+        Self::spawn_at(config, SocketAddr::from(([127, 0, 0, 1], port)), configure).await
+    }
+
+    pub async fn spawn_at<const SSL: bool, F>(
+        config: UsSocketContextOptions,
+        addr: SocketAddr,
+        configure: F,
+    ) -> Result<ServerHandle<SSL>, ServerError>
+    where
+        F: FnOnce(&mut AppStruct<SSL>) + Send + 'static,
+    {
+        let port = addr.port();
         let rt_handle = tokio::runtime::Handle::current();
-        let (startup_tx, startup_rx) = oneshot::channel::<Result<ReadyServer, ServerError>>();
+        let (startup_tx, startup_rx) = oneshot::channel::<Result<ServerHandle<SSL>, ServerError>>();
 
         let join_handle = std::thread::Builder::new()
             .name("uws-event-loop".to_string())
@@ -111,6 +121,7 @@ impl ServerHarness {
                 // synchronous uWS route and WebSocket callbacks works on this
                 // dedicated OS thread.
                 let _rt_guard = rt_handle.enter();
+                let _scope = LoopHandleStore::enter();
 
                 let mut app = match AppStruct::<SSL>::new(config, None) {
                     Ok(app) => app,
@@ -128,25 +139,34 @@ impl ServerHarness {
                 let should_run_cb = Rc::clone(&should_run);
                 let loop_bridge_cb = loop_bridge.clone();
 
-                app.listen(
-                    port,
+                app.listen_addr(
+                    addr,
                     Some(move |listen_socket: Option<ListenSocket>| {
                         if let Some(listen_socket) = listen_socket {
-                            if let Some(bound_port) = listen_socket.local_port::<SSL>() {
+                            if let Some(bound_port) = listen_socket.local_port() {
                                 let listen_token = LoopHandleStore::insert(listen_socket);
-                                let ready = ReadyServer {
-                                    port: bound_port,
+                                let ready = ServerHandle::<SSL> {
+                                    join_handle: None,
+                                    shutdown_sent: false,
+                                    addr: SocketAddr::new(addr.ip(), bound_port),
                                     loop_bridge: loop_bridge_cb,
                                     app_token,
                                     listen_token,
                                 };
-                                if startup_tx.send(Ok(ready)).is_ok() {
-                                    should_run_cb.set(true);
-                                } else if let Some(ls) = LoopHandleStore::remove(listen_token) {
-                                    ls.close::<SSL>();
+                                // The value in the channel owns shutdown, even before the
+                                // receiving future polls again. On failed delivery, close inline.
+                                match startup_tx.send(Ok(ready)) {
+                                    Ok(()) => should_run_cb.set(true),
+                                    Err(Ok(mut handle)) => {
+                                        handle.shutdown_sent = true;
+                                        if let Some(ls) = LoopHandleStore::remove(listen_token) {
+                                            ls.close();
+                                        }
+                                    }
+                                    Err(Err(_)) => unreachable!(),
                                 }
                             } else {
-                                listen_socket.close::<SSL>();
+                                listen_socket.close();
                                 let _ = startup_tx.send(Err(ServerError::BindFailed { port }));
                             }
                         } else {
@@ -165,14 +185,10 @@ impl ServerHarness {
             .map_err(ServerError::ThreadSpawn)?;
 
         match startup_rx.await {
-            Ok(Ok(ready)) => Ok(ServerHandle {
-                port: ready.port,
-                loop_bridge: ready.loop_bridge,
-                app_token: ready.app_token,
-                listen_token: ready.listen_token,
-                join_handle: Some(join_handle),
-                shutdown_sent: false,
-            }),
+            Ok(Ok(mut ready)) => {
+                ready.join_handle = Some(join_handle);
+                Ok(ready)
+            }
             Ok(Err(err)) => {
                 let _ = tokio::task::spawn_blocking(move || join_handle.join()).await;
                 Err(err)
@@ -194,7 +210,7 @@ impl ServerHarness {
 /// triggers best-effort loop-deferred shutdown so leaked servers do not hang
 /// process exit or tests.
 pub struct ServerHandle<const SSL: bool> {
-    port: u16,
+    addr: SocketAddr,
     loop_bridge: EventLoopBridge,
     app_token: LoopToken<NativeApp>,
     listen_token: LoopToken<ListenSocket>,
@@ -206,7 +222,7 @@ impl<const SSL: bool> fmt::Debug for ServerHandle<SSL> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerHandle")
             .field("ssl", &SSL)
-            .field("port", &self.port)
+            .field("addr", &self.addr)
             .field("shutdown_sent", &self.shutdown_sent)
             .finish()
     }
@@ -215,12 +231,12 @@ impl<const SSL: bool> fmt::Debug for ServerHandle<SSL> {
 impl<const SSL: bool> ServerHandle<SSL> {
     /// Returns the local TCP port the server is bound to.
     pub fn port(&self) -> u16 {
-        self.port
+        self.addr.port()
     }
 
-    /// Returns the local loopback socket address (`127.0.0.1:<port>`) for this server.
+    /// Returns the bound socket address for this server.
     pub fn local_addr(&self) -> SocketAddr {
-        SocketAddr::from(([127, 0, 0, 1], self.port))
+        self.addr
     }
 
     /// Alias for [`Self::local_addr`].
@@ -248,11 +264,13 @@ impl<const SSL: bool> ServerHandle<SSL> {
         Ok(())
     }
 
+    pub(crate) fn stop_accepting(&self) {
+        let _ = self.loop_bridge.close_listen_socket(self.listen_token);
+    }
+
     fn request_shutdown(&self) {
-        let _ = self
-            .loop_bridge
-            .close_listen_socket::<SSL>(self.listen_token);
-        let _ = self.loop_bridge.close_app::<SSL>(self.app_token);
+        let _ = self.loop_bridge.close_listen_socket(self.listen_token);
+        let _ = self.loop_bridge.close_app(self.app_token);
     }
 }
 

@@ -14,6 +14,67 @@ use tokio_tungstenite::tungstenite::Message;
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn disconnect_releases_idle_stream_producer() {
+    let (done, mut completed) = tokio::sync::mpsc::channel(1);
+    let server = async_uws::App::new()
+        .ws("/", move |ws| {
+            let done = done.clone();
+            async move {
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                let result = ws.send_stream(rx).await;
+                assert!(tx.is_closed());
+                done.send(result).await.unwrap();
+                Ok(())
+            }
+        })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let (client, _) = connect_async(format!("ws://{}/", server.local_addr()))
+        .await
+        .unwrap();
+    drop(client);
+    assert_eq!(
+        timeout(TEST_TIMEOUT, completed.recv()).await.unwrap(),
+        Some(Err(async_uws::WsError::Closed))
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn builder_authorizes_and_streams_one_binary_message() {
+    use async_uws::{App, UpgradeDecision};
+    let server = App::new()
+        .ws_with_config(
+            "/stream",
+            Default::default(),
+            |_| async { UpgradeDecision::accept().data(42u32) },
+            |ws| async move {
+                assert_eq!(ws.connection_data::<u32>(), Some(&42));
+                let (tx, rx) = tokio::sync::mpsc::channel(2);
+                tx.send(bytes::Bytes::from_static(b"first")).await.unwrap();
+                tx.send(bytes::Bytes::from_static(b"second")).await.unwrap();
+                drop(tx);
+                ws.send_stream(rx).await?;
+                ws.flush().await
+            },
+        )
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let (mut client, _) = connect_async(format!("ws://{}/stream", server.local_addr()))
+        .await
+        .unwrap();
+    let msg = timeout(TEST_TIMEOUT, client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg, Message::Binary(b"firstsecond".to_vec()));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn ws_text_and_binary_echo() {
     let handle = ServerHarness::spawn::<false, _>(UsSocketContextOptions::default(), 0, |app| {
         app.ws(

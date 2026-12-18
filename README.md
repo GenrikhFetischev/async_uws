@@ -1,11 +1,24 @@
 # Rust Async HTTP and WebSocket Server
 
-This server is built on top of `uWebSockets`, leveraging `tokio` for asynchronous runtime support. It is suitable for
-Rust applications that require high-performance non-blocking I/O operations. If asynchronous programming is not a
-requirement for your project, you may consider using a synchronous Rust server instead.
-If you don't need tokio you might be interested
-in [libuwebsockets_rs](https://github.com/GenrikhFetischev/uwebsockets_rs) - this is a zero-dependency rust library on
-top of `uWebSockets`with the same API as in original package.
+## Migration to 0.1.0 (local candidate)
+
+Use [App](examples/builder.rs) in place of AppStruct and ServerHarness::spawn.
+Register shared data and routes before bind. Pass an explicit address such as
+`127.0.0.1:0` for a loopback listener on a free port, then read server.local_addr().
+Call server.shutdown().await for graceful shutdown.
+
+HTTP handlers receive Request and return IntoResponse. Header values preserve
+raw bytes. Use get_exchange for explicit control and consume the exchange once.
+Body::stream writes chunked responses. Body::sized_stream takes a length
+and closes an incomplete response. WebSocket::recv returns a typed Message
+with Text, Binary, Ping, Pong or Close variants. WebSocket::send_stream takes a bounded
+channel of binary chunks. Dropping the sender ends the message. Cancelling an
+incomplete send can close the connection. A successful flush does not confirm
+peer receipt.
+
+Default features enable vendored native sources and TLS. For a plain vendored
+build disable defaults and enable `vendored`. Use matching local 0.1.0 crates
+until the release is available.
 
 ## Usage
 
@@ -13,7 +26,7 @@ Add `async_uws` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-async_uws = "0.0.29"
+async_uws = "0.1.0"
 ```
 
 Native library compilation and linking (`libuv`, `openssl`, `zlib`, and the C++ standard library) are handled automatically by [`libuwebsockets-sys`](https://github.com/GenrikhFetischev/libuwebsockets-sys) — no custom `build.rs` is required in downstream crates.

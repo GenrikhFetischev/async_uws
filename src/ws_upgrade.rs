@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use log::debug;
+use tracing::debug;
 use uwebsockets_rs::http_response::HttpResponseStruct;
 use uwebsockets_rs::websocket_behavior::UpgradeContext;
 
@@ -46,7 +46,7 @@ pub(crate) trait UpgradeOps: Send + Sync + 'static {
 
 struct NativeUpgradeOps<const SSL: bool> {
     response_token: LoopToken<HttpResponseStruct<SSL>>,
-    upgrade_ctx_token: LoopToken<UpgradeContext>,
+    upgrade_ctx_token: LoopToken<UpgradeContext<SSL, WsLoopState<SSL>>>,
     is_aborted: Arc<AtomicBool>,
     data_storage: SharedDataStorage,
     max_backpressure: usize,
@@ -82,7 +82,7 @@ impl<const SSL: bool> UpgradeOps for NativeUpgradeOps<SSL> {
             user_data.unwrap_or_default(),
         );
 
-        response.upgrade(
+        let _ = response.upgrade(
             &ws_key,
             ws_protocol.as_deref(),
             ws_extensions.as_deref(),
@@ -133,6 +133,7 @@ pub struct WsUpgrade<const SSL: bool, E: LoopExecutor = UwsLoopAdapter> {
     loop_bridge: EventLoopBridge<E>,
     upgrade_ops: Arc<dyn UpgradeOps>,
     consumed: bool,
+    pub(crate) disconnect: tokio_util::sync::CancellationToken,
 }
 
 impl<const SSL: bool, E: LoopExecutor> fmt::Debug for WsUpgrade<SSL, E> {
@@ -154,7 +155,7 @@ impl<const SSL: bool> WsUpgrade<SSL, UwsLoopAdapter> {
     pub(crate) fn from_native(
         native_res: HttpResponseStruct<SSL>,
         request: HttpRequest,
-        upgrade_ctx: UpgradeContext,
+        upgrade_ctx: UpgradeContext<SSL, WsLoopState<SSL>>,
         data_storage: SharedDataStorage,
         loop_bridge: EventLoopBridge<UwsLoopAdapter>,
         max_backpressure: usize,
@@ -164,10 +165,13 @@ impl<const SSL: bool> WsUpgrade<SSL, UwsLoopAdapter> {
         let res_token = LoopHandleStore::insert(native_res);
         let ctx_token = LoopHandleStore::insert(upgrade_ctx);
 
+        let disconnect = tokio_util::sync::CancellationToken::new();
+        let cancelled = disconnect.clone();
         let abort_flag = Arc::clone(&is_aborted);
         let _ = LoopHandleStore::with_mut(res_token, |res| {
             res.on_aborted(move || {
                 abort_flag.store(true, Ordering::Release);
+                cancelled.cancel();
                 let _ = LoopHandleStore::remove(res_token);
                 let _ = LoopHandleStore::remove(ctx_token);
             });
@@ -188,6 +192,7 @@ impl<const SSL: bool> WsUpgrade<SSL, UwsLoopAdapter> {
             is_aborted,
             loop_bridge,
             upgrade_ops,
+            disconnect,
             consumed: false,
         }
     }
@@ -208,6 +213,7 @@ impl<const SSL: bool, E: LoopExecutor> WsUpgrade<SSL, E> {
             is_aborted,
             loop_bridge,
             upgrade_ops,
+            disconnect: Default::default(),
             consumed: false,
         }
     }
@@ -218,7 +224,7 @@ impl<const SSL: bool, E: LoopExecutor> WsUpgrade<SSL, E> {
     }
 
     /// Looks up shared application state registered via `App::data`.
-    pub fn data<T: Send + Sync + Clone + 'static>(&self) -> Option<&T> {
+    pub fn data<T: Send + Sync + 'static>(&self) -> Option<&T> {
         self.data_storage.get_data::<T>()
     }
 
@@ -257,6 +263,9 @@ impl<const SSL: bool, E: LoopExecutor> WsUpgrade<SSL, E> {
     /// `400 Bad Request` and returns `Err(HttpError::MissingWebSocketKey)`
     /// without panicking.
     pub fn default_upgrade(self) -> Result<(), HttpError> {
+        self.accept_with(None)
+    }
+    pub(crate) fn accept_with(self, data: Option<SharedDataStorage>) -> Result<(), HttpError> {
         let Some(ws_key) = self
             .request()
             .get_header("sec-websocket-key")
@@ -269,6 +278,18 @@ impl<const SSL: bool, E: LoopExecutor> WsUpgrade<SSL, E> {
             return Err(HttpError::MissingWebSocketKey);
         };
 
+        if self
+            .request()
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
+            .count()
+            != 1
+            || !uwebsockets_rs::http_response::valid_websocket_key(&ws_key)
+        {
+            let _ = self.reject("400 Bad Request", None);
+            return Err(HttpError::InvalidWebSocketKey);
+        }
         let ws_protocol = self
             .request()
             .get_header("sec-websocket-protocol")
@@ -278,7 +299,7 @@ impl<const SSL: bool, E: LoopExecutor> WsUpgrade<SSL, E> {
             .get_header("sec-websocket-extensions")
             .map(String::from);
 
-        self.upgrade(ws_key, ws_protocol, ws_extensions, None)
+        self.upgrade(ws_key, ws_protocol, ws_extensions, data)
     }
 
     /// Rejects the WebSocket upgrade with an HTTP status line and optional body,
@@ -312,10 +333,10 @@ impl<const SSL: bool, E: LoopExecutor> Drop for WsUpgrade<SSL, E> {
         self.consumed = true;
 
         if !self.is_aborted.load(Ordering::Acquire) {
-            log::warn!(
+            tracing::warn!(
                 "async_uws: WsUpgrade dropped without calling upgrade() or reject() for {} {}; sending 500 Internal Server Error",
                 self.request.method,
-                self.request.url
+                self.request.url.split('?').next().unwrap_or_default()
             );
         }
 
@@ -329,9 +350,9 @@ impl<const SSL: bool, E: LoopExecutor> Drop for WsUpgrade<SSL, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use crate::data_storage::DataStorage;
     use crate::loop_bridge::TestLoopExecutor;
+    use std::sync::Mutex;
 
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
     struct RecordedUpgrade {
@@ -409,7 +430,7 @@ mod tests {
         HttpRequest {
             headers: headers
                 .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .map(|(k, v)| ((*k).to_string(), v.as_bytes().to_vec()))
                 .collect(),
             full_url: "/ws".to_string(),
             url: "/ws".to_string(),
@@ -419,10 +440,7 @@ mod tests {
         }
     }
 
-    fn make_fixture(
-        headers: &[(&str, &str)],
-        executor: Arc<TestLoopExecutor>,
-    ) -> TestFixture {
+    fn make_fixture(headers: &[(&str, &str)], executor: Arc<TestLoopExecutor>) -> TestFixture {
         let recorded = Arc::new(Mutex::new(RecordedUpgrade::default()));
         let is_aborted = Arc::new(AtomicBool::new(false));
         let response_token = LoopHandleStore::insert(FakeNativeResponse {
@@ -458,6 +476,16 @@ mod tests {
 
     fn is_stored<T: 'static>(token: LoopToken<T>) -> bool {
         LoopHandleStore::with(token, |_| ()).is_some()
+    }
+
+    #[test]
+    fn default_upgrade_rejects_malformed_nonce() {
+        let executor = Arc::new(TestLoopExecutor::eager());
+        let fixture = make_fixture(&[("sec-websocket-key", "abc")], executor);
+        assert_eq!(
+            fixture.upgrade.default_upgrade(),
+            Err(HttpError::InvalidWebSocketKey)
+        );
     }
 
     #[test]
@@ -525,10 +553,7 @@ mod tests {
     #[test]
     fn reject_writes_status_body_and_releases_both_tokens() {
         let executor = Arc::new(TestLoopExecutor::queued());
-        let fixture = make_fixture(
-            &[("sec-websocket-key", "abc")],
-            Arc::clone(&executor),
-        );
+        let fixture = make_fixture(&[("sec-websocket-key", "abc")], Arc::clone(&executor));
 
         let result = fixture
             .upgrade
@@ -553,10 +578,7 @@ mod tests {
     #[test]
     fn drop_unconsumed_upgrade_cleans_up_both_tokens_and_sends_500() {
         let executor = Arc::new(TestLoopExecutor::queued());
-        let fixture = make_fixture(
-            &[("sec-websocket-key", "abc")],
-            Arc::clone(&executor),
-        );
+        let fixture = make_fixture(&[("sec-websocket-key", "abc")], Arc::clone(&executor));
 
         assert!(is_stored(fixture.response_token));
         assert!(is_stored(fixture.upgrade_ctx_token));
@@ -580,10 +602,7 @@ mod tests {
     #[test]
     fn drop_aborted_unconsumed_upgrade_cleans_up_tokens_without_responding() {
         let executor = Arc::new(TestLoopExecutor::queued());
-        let fixture = make_fixture(
-            &[("sec-websocket-key", "abc")],
-            Arc::clone(&executor),
-        );
+        let fixture = make_fixture(&[("sec-websocket-key", "abc")], Arc::clone(&executor));
 
         fixture.is_aborted.store(true, Ordering::Release);
         assert!(fixture.upgrade.is_aborted());

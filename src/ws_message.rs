@@ -10,6 +10,13 @@ pub enum WsMessage {
 }
 
 impl WsMessage {
+    pub(crate) fn payload_len(&self) -> usize {
+        match self {
+            Self::Message(data, _) | Self::Fragmented(data, ..) => data.len(),
+            Self::Ping(data) | Self::Pong(data) => data.as_ref().map_or(0, Vec::len),
+            Self::Close(_, reason) => reason.as_ref().map_or(0, String::len),
+        }
+    }
     pub fn is_fragmented(&self) -> bool {
         matches!(self, WsMessage::Fragmented(_, _, _))
     }

@@ -1,5 +1,8 @@
+#[cfg(feature = "tls")]
 use std::path::PathBuf;
+#[cfg(feature = "tls")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "tls")]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,18 +11,26 @@ use async_uws::{ServerHarness, WsMessage, WsRouteSettings};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+#[cfg(feature = "tls")]
 use tokio::sync::{oneshot, Mutex};
 use tokio::time::timeout;
+#[cfg(feature = "tls")]
 use tokio_rustls::rustls::pki_types::ServerName;
+#[cfg(feature = "tls")]
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+#[cfg(feature = "tls")]
 use tokio_rustls::TlsConnector;
+#[cfg(feature = "tls")]
+use tokio_tungstenite::client_async;
+use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{client_async, connect_async};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(feature = "tls")]
 struct TempDirGuard(PathBuf);
 
+#[cfg(feature = "tls")]
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -155,12 +166,14 @@ async fn concurrent_http_and_ws_storm_then_graceful_shutdown() {
     drop(held_sockets);
 }
 
+#[cfg(feature = "tls")]
 struct EphemeralTlsFixture {
     _cleanup_guard: TempDirGuard,
     server_options: UsSocketContextOptions,
     client_connector: TlsConnector,
 }
 
+#[cfg(feature = "tls")]
 fn create_ephemeral_tls_fixture() -> EphemeralTlsFixture {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let unique_id = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -211,6 +224,7 @@ fn create_ephemeral_tls_fixture() -> EphemeralTlsFixture {
     }
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn tls_https_smoke_test() {
     let tls = create_ephemeral_tls_fixture();
@@ -269,6 +283,7 @@ async fn tls_https_smoke_test() {
         .expect("TLS server shutdown failed");
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn tls_wss_echo_and_ping_pong() {
     let tls = create_ephemeral_tls_fixture();

@@ -2,7 +2,7 @@ use uwebsockets_rs::http_request::HttpRequest as SyncHttpRequest;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HttpRequest {
-    pub headers: Vec<(String, String)>,
+    pub headers: Vec<(String, Vec<u8>)>,
     pub full_url: String,
     pub url: String,
     pub method: String,
@@ -15,7 +15,7 @@ impl HttpRequest {
         self.headers
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(header_name))
-            .map(|(_, value)| value.as_str())
+            .and_then(|(_, value)| std::str::from_utf8(value).ok())
     }
 
     /// Returns `true` when the request carries a body — either via
@@ -36,14 +36,11 @@ impl HttpRequest {
     }
 }
 
-impl From<&SyncHttpRequest> for HttpRequest {
+impl From<&SyncHttpRequest<'_>> for HttpRequest {
     fn from(request: &SyncHttpRequest) -> Self {
         let mut headers = Vec::new();
         request.for_each_header_bytes(|key, value| {
-            headers.push((
-                String::from_utf8_lossy(key).into_owned(),
-                String::from_utf8_lossy(value).into_owned(),
-            ));
+            headers.push((String::from_utf8_lossy(key).into_owned(), value.to_vec()));
         });
 
         let mut parameters = Vec::new();
@@ -70,7 +67,7 @@ impl From<&SyncHttpRequest> for HttpRequest {
     }
 }
 
-impl From<&mut SyncHttpRequest> for HttpRequest {
+impl From<&mut SyncHttpRequest<'_>> for HttpRequest {
     fn from(request: &mut SyncHttpRequest) -> Self {
         Self::from(&*request)
     }
@@ -84,7 +81,7 @@ mod tests {
         HttpRequest {
             headers: headers
                 .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .map(|(k, v)| ((*k).to_string(), v.as_bytes().to_vec()))
                 .collect(),
             full_url: "/test".to_string(),
             url: "/test".to_string(),

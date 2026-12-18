@@ -14,12 +14,12 @@ impl DataStorage {
         }
     }
 
-    pub fn add_data<T: Send + Sync + Clone + 'static>(&mut self, data: T) {
+    pub fn add_data<T: Send + Sync + 'static>(&mut self, data: T) {
         let type_id = TypeId::of::<T>();
         self.storage.insert(type_id, Box::new(data));
     }
 
-    pub fn get_data<T: Send + Sync + Clone + 'static>(&self) -> Option<&T> {
+    pub fn get_data<T: Send + Sync + 'static>(&self) -> Option<&T> {
         self.storage
             .get(&TypeId::of::<T>())
             .and_then(|boxed| (&**boxed as &(dyn Any + 'static)).downcast_ref())

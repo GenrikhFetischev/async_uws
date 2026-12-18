@@ -1,26 +1,32 @@
 [package]
 name = "async_uws"
-version = "0.0.29"
+version = "0.1.0"
 edition = "2021"
 authors = ["Genrikh Fetishchev <genrikhfetischev@gmail.com>"]
 description = "Rust async HTTP & WebSocket server based on uWebSockets"
 license = "MIT"
-homepage = "https://github.com/GenrikhFetischev/async_uws"
 repository = "https://github.com/GenrikhFetischev/async_uws"
 keywords = ["http", "websocket", "server", "uwebsockets"]
 
-[profile.dev]
-debug = true
+[features]
+default = ["tls", "vendored"]
+tls = ["uwebsockets_rs/tls"]
+vendored = ["uwebsockets_rs/vendored"]
 
 
 [dependencies]
-uwebsockets_rs = "0.0.11"
-tokio = { version = "1.35.1", features = ["full"] }
-log = "0.4.20"
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+uwebsockets_rs = { version = "0.1.0", default-features = false }
+tokio = { version = "1.35.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }
 
 [dev-dependencies]
+proptest = "1"
+loom = "0.7"
 tokio-tungstenite = "0.24"
-futures-util = "0.3"
 rcgen = "0.13"
 tokio-rustls = "0.26"
 

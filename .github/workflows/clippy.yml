@@ -17,17 +17,6 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: async_uws
-      - uses: actions/checkout@v4
-        with:
-          repository: GenrikhFetischev/uwebsockets_rs
-          path: uwebsockets_rs
-      - uses: actions/checkout@v4
-        with:
-          repository: GenrikhFetischev/libuwebsockets-sys
-          path: libuwebsockets-sys
-          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -48,10 +37,9 @@ jobs:
           brew install pkg-config libuv openssl@3
           echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
       - name: Test and Clippy
-        working-directory: async_uws
         run: |
-          cargo test
-          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
 
   asan:
     name: AddressSanitizer (ubuntu-latest)
@@ -59,17 +47,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: async_uws
-      - uses: actions/checkout@v4
-        with:
-          repository: GenrikhFetischev/uwebsockets_rs
-          path: uwebsockets_rs
-      - uses: actions/checkout@v4
-        with:
-          repository: GenrikhFetischev/libuwebsockets-sys
-          path: libuwebsockets-sys
-          submodules: recursive
       - uses: dtolnay/rust-toolchain@nightly
       - name: Install Linux prerequisites
         run: |
@@ -86,5 +63,4 @@ jobs:
           RUSTFLAGS: "-Z sanitizer=address"
           CFLAGS_x86_64_unknown_linux_gnu: -fsanitize=address
           CXXFLAGS_x86_64_unknown_linux_gnu: -fsanitize=address
-        working-directory: async_uws
-        run: cargo test --target x86_64-unknown-linux-gnu
+        run: cargo test --locked --target x86_64-unknown-linux-gnu

@@ -1,6 +1,6 @@
 # Rust Async HTTP and WebSocket Server
 
-## Migration to 0.1.0 (local candidate)
+## Migration to 0.1.0
 
 Use [App](examples/builder.rs) in place of AppStruct and ServerHarness::spawn.
 Register shared data and routes before bind. Pass an explicit address such as
@@ -17,16 +17,12 @@ incomplete send can close the connection. A successful flush does not confirm
 peer receipt.
 
 Default features enable vendored native sources and TLS. For a plain vendored
-build disable defaults and enable `vendored`. Use matching local 0.1.0 crates
-until the release is available.
+build disable defaults and enable `vendored`.
 
 ## Local checks
 
-Check out async_uws, uwebsockets_rs and libuwebsockets-sys in sibling directories.
-Initialize the native submodules in libuwebsockets-sys. Cargo uses relative
-paths to the sibling crates, so local edits are visible immediately.
-Run `cargo test` from this directory or `cargo test --workspace --locked`
-from the parent workspace. Cargo removes the sibling paths when packaging.
+Run `cargo test --locked` from this repository. Cargo downloads uwebsockets_rs 0.1.0
+from crates.io. No sibling checkout is required.
 
 ## Usage
 

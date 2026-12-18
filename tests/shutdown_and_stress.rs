@@ -227,12 +227,12 @@ fn create_ephemeral_tls_fixture() -> EphemeralTlsFixture {
 #[cfg(feature = "tls")]
 #[tokio::test]
 async fn same_handler_serves_plain_and_tls() {
-    async fn handler(_: async_uws::Request) -> &'static str {
-        "same"
+    async fn handler(request: async_uws::Request) -> bytes::Bytes {
+        request.collect().await.unwrap()
     }
     async fn check(mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
         stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTrailer: X-End\r\nConnection: close\r\n\r\n4\r\nsame\r\n0\r\nX-End: yes\r\n\r\n")
             .await
             .unwrap();
         let mut data = Vec::new();
@@ -243,7 +243,7 @@ async fn same_handler_serves_plain_and_tls() {
         assert!(data.ends_with(b"\r\n\r\nsame"));
     }
     let plain = async_uws::App::new()
-        .get("/", handler)
+        .post("/", handler)
         .bind("127.0.0.1:0")
         .await
         .unwrap();
@@ -252,7 +252,7 @@ async fn same_handler_serves_plain_and_tls() {
 
     let tls = create_ephemeral_tls_fixture();
     let secure = async_uws::App::new()
-        .get("/", handler)
+        .post("/", handler)
         .tls(tls.server_options)
         .bind("127.0.0.1:0")
         .await

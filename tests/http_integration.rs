@@ -156,12 +156,23 @@ async fn sized_stream_retries_a_slow_reader_in_order() {
         .bind("127.0.0.1:0")
         .await
         .unwrap();
-    let mut socket = TcpStream::connect(server.local_addr()).await.unwrap();
+    let client = tokio::net::TcpSocket::new_v4().unwrap();
+    client.set_recv_buffer_size(64 * 1024).unwrap();
+    let mut socket = client.connect(server.local_addr()).await.unwrap();
     socket
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
+    timeout(TEST_TIMEOUT, socket.readable())
+        .await
+        .unwrap()
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        server.stats().active_http_handlers,
+        1,
+        "reader should stall the producer"
+    );
     let mut wire = Vec::new();
     timeout(TEST_TIMEOUT, socket.read_to_end(&mut wire))
         .await
@@ -175,6 +186,14 @@ async fn sized_stream_retries_a_slow_reader_in_order() {
     for (i, chunk) in wire[offset..].chunks(SIZE).enumerate() {
         assert!(chunk.iter().all(|&b| b == i as u8));
     }
+    timeout(TEST_TIMEOUT, async {
+        while server.stats().active_http_handlers != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.stats().aborted_requests, 0);
     server.shutdown().await.unwrap();
 }
 
@@ -726,4 +745,92 @@ async fn http_panicking_handler_does_not_crash_server() {
         .await
         .expect("shutdown timed out")
         .expect("shutdown failed");
+}
+
+#[tokio::test]
+async fn http_parser_rejects_invalid_host_and_lengths_using_chunk_state_bits() {
+    let server = async_uws::App::new()
+        .post("/", |_| async { "unexpected" })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    // The top byte of the parser's 64-bit length is reserved for chunk state.
+    for headers in [
+        "Host: user@localhost",
+        "Host: localhost\r\nHost: other",
+        "Host: localhost\r\nContent-Length: 72057594037927936",
+    ] {
+        let request = format!("POST / HTTP/1.1\r\n{headers}\r\nConnection: close\r\n\r\n");
+        let response = send_raw_http(server.local_addr(), request.as_bytes()).await;
+        assert_eq!(
+            response.status_line, "HTTP/1.1 400 Bad Request",
+            "{headers}"
+        );
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn http_options_asterisk_reaches_handler() {
+    let server = async_uws::App::new()
+        .options("/*", |request| async move { request.uri.to_string() })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let response = send_raw_http(
+        server.local_addr(),
+        b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(response.body, b"*");
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn http_paused_upload_resumes_and_trailers_leave_keep_alive_intact() {
+    let gate = Arc::new(Notify::new());
+    let reader = gate.clone();
+    let server = async_uws::App::new()
+        .post("/", move |request| {
+            let reader = reader.clone();
+            async move {
+                reader.notified().await;
+                request.collect().await.unwrap()
+            }
+        })
+        .get("/", |_| async { "next" })
+        .bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    timeout(TEST_TIMEOUT, async {
+        let mut socket = TcpStream::connect(server.local_addr()).await.unwrap();
+        socket.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTrailer: X-End\r\n\r\n").await.unwrap();
+        // Fill the body channel while the handler is gated, then send the
+        // final chunk only once the socket has resumed reading.
+        let mut chunks = Vec::new();
+        for byte in b'a'..=b'z' {
+            chunks.extend_from_slice(&[b'1', b'\r', b'\n', byte, b'\r', b'\n']);
+        }
+        socket.write_all(&chunks).await.unwrap();
+        while server.stats().body_pauses == 0 {
+            tokio::task::yield_now().await;
+        }
+        gate.notify_one();
+        while server.stats().body_resumes == 0 {
+            tokio::task::yield_now().await;
+        }
+        socket.write_all(b"1\r\n!\r\n0\r\nX-End: yes\r\n\r\n").await.unwrap();
+        let mut first = Vec::new();
+        while !first.ends_with(b"\r\n\r\n") {
+            first.push(socket.read_u8().await.unwrap());
+        }
+        let mut body = [0; 27];
+        socket.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, b"abcdefghijklmnopqrstuvwxyz!");
+        socket.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut next = Vec::new();
+        socket.read_to_end(&mut next).await.unwrap();
+        assert_eq!(parse_http_response(&next).body, b"next");
+    }).await.unwrap();
+    server.shutdown().await.unwrap();
 }

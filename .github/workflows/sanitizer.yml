@@ -10,7 +10,8 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm]
         mode: [address, thread, adapter]
     runs-on: ${{ matrix.os }}
-    container: rust:1.100.1-trixie
+    # TSan may need personality(ADDR_NO_RANDOMIZE), blocked by Docker.
+    container: ${{ matrix.mode != 'thread' && 'rust:1.100.1-trixie' || null }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: GenrikhFetischev/uwebsockets_rs
-          ref: 77de4faf52d2791eeea47548e53fefd5ab19cd05
+          ref: a8d71ac772c193dc222bd2efb2948695c000335b
           path: uwebsockets_rs
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -33,13 +34,27 @@ jobs:
         run: |
           cp -R async_uws/.github/candidate/. .
           for crate in libuwebsockets-sys uwebsockets_rs async_uws; do git -C "$crate" rev-parse HEAD; done
-      - run: |
-          # Use the image's configured mirrors and archive signing key.
-          sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
-          grep -q '^Types: .*deb-src' /etc/apt/sources.list.d/debian.sources
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential rsync python3 clang cmake libclang-rt-dev pkg-config libclang-dev libuv1-dev libssl-dev zlib1g-dev
+      - name: Install native dependencies
+        shell: bash
+        run: |
+          elevate=()
+          if [[ "${{ matrix.mode }}" == thread ]]; then
+            elevate=(sudo)
+          fi
+          "${elevate[@]}" apt-get update
+          "${elevate[@]}" apt-get install -y --no-install-recommends build-essential rsync python3 clang cmake libclang-rt-dev pkg-config libclang-dev libuv1-dev libssl-dev zlib1g-dev
           rustup toolchain install nightly --profile minimal --component rust-src
+      - name: Fetch TSan dependency sources from Debian
+        if: matrix.mode == 'thread'
+        run: |
+          mkdir -p target/tsan-sources
+          docker run --rm -v "$PWD/target/tsan-sources:/sources" -w /sources debian:trixie bash -ec '
+            sed -i "s/^Types: deb$/Types: deb deb-src/" /etc/apt/sources.list.d/debian.sources
+            apt-get update
+            apt-get install -y --no-install-recommends dpkg-dev ca-certificates
+            apt-get source libuv1 openssl
+          '
+          echo "TSAN_SOURCES=$PWD/target/tsan-sources" >> "$GITHUB_ENV"
       - name: Run sanitizer tests with and without TLS
         env:
           RUSTUP_TOOLCHAIN: nightly

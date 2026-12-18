@@ -7,7 +7,11 @@ build=$(mktemp -d "$PWD/target/tsan-deps.XXXXXXXX")
 export LIBUV_DIR="$build/uv" OPENSSL_DIR="$build/ssl"
 (
     cd "$build"
-    apt-get source libuv1 openssl
+    if [ -n "${TSAN_SOURCES:-}" ]; then
+        cp -R "$TSAN_SOURCES"/libuv1-*/ "$TSAN_SOURCES"/openssl-*/ .
+    else
+        apt-get source libuv1 openssl
+    fi
     # Debian's regular libuv closes descriptors via syscall. Its TSan build
     # explicitly tells the runtime about close so it can track fd reuse.
     CC=clang cmake -S libuv1-*/ -B uv-build -DTSAN=ON \

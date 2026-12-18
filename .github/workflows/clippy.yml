@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: GenrikhFetischev/uwebsockets_rs
-          ref: 77de4faf52d2791eeea47548e53fefd5ab19cd05
+          ref: a8d71ac772c193dc222bd2efb2948695c000335b
           path: uwebsockets_rs
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm]
+        os: [macos-15, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: GenrikhFetischev/uwebsockets_rs
-          ref: 77de4faf52d2791eeea47548e53fefd5ab19cd05
+          ref: a8d71ac772c193dc222bd2efb2948695c000335b
           path: uwebsockets_rs
           persist-credentials: false
       - uses: actions/checkout@v4

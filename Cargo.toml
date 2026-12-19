@@ -24,7 +24,7 @@ futures-util = "0.3"
 http = "1"
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
-uwebsockets_rs = { version = "0.2.1", git = "https://github.com/GenrikhFetischev/uwebsockets_rs", rev = "312d913c2801a2813e0c8d5f86aee1d0e275ecca", default-features = false }
+uwebsockets_rs = { version = "0.2.1", default-features = false }
 tokio = { version = "1.35.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }
 
 [dev-dependencies]

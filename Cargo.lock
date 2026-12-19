@@ -541,7 +541,8 @@ dependencies = [
 [[package]]
 name = "libuwebsockets-sys"
 version = "0.2.1"
-source = "git+https://github.com/GenrikhFetischev/libuwebsockets-sys?rev=576c2a691f29a914afb7d5dd09026e30b27526c6#576c2a691f29a914afb7d5dd09026e30b27526c6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2871087b2e0f2d0f10f89547cf805ccb629248c5a66fdca128698f22e1a89f85"
 dependencies = [
  "bindgen 0.69.5",
  "cc",
@@ -1384,7 +1385,8 @@ checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
 [[package]]
 name = "uwebsockets_rs"
 version = "0.2.1"
-source = "git+https://github.com/GenrikhFetischev/uwebsockets_rs?rev=312d913c2801a2813e0c8d5f86aee1d0e275ecca#312d913c2801a2813e0c8d5f86aee1d0e275ecca"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6e22f3ac4af65ac1d4f050a08e5bd3520bd128efbf152a2412ffcf74438b9bf"
 dependencies = [
  "base64",
  "libuwebsockets-sys",

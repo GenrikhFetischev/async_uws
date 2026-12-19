@@ -1,5 +1,7 @@
 # Rust Async HTTP and WebSocket Server
 
+[uWS Rust guide](https://genrikhfetischev.github.io/async_uws/) · [Quickstart](https://genrikhfetischev.github.io/async_uws/quickstart.html) · [HTTP and shared state](https://genrikhfetischev.github.io/async_uws/http.html) · [WebSocket echo](https://genrikhfetischev.github.io/async_uws/websocket.html) · [API reference](https://docs.rs/async_uws/0.2.0/)
+
 ## Migration to 0.2.0
 
 Upgrade both wrappers and any direct `libuwebsockets-sys` dependency to
@@ -27,10 +29,8 @@ build disable defaults and enable `vendored`.
 
 ## Local checks
 
-Before publication, use the parent workspace and its local overrides.
-After dependencies are published, refresh the standalone lockfile with
-`cargo metadata --format-version 1` outside the parent workspace, review
-registry checksums and run `cargo test --locked`.
+Run `cargo test --locked` in a standalone checkout to test against the published
+dependencies. The parent workspace uses local overrides for coordinated changes.
 
 ## Usage
 

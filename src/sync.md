@@ -32,6 +32,6 @@ A long callback holds up other sockets on that loop. For slow operations:
 3. Give the worker owned data and a cloned `EventLoopHandle`. Call `defer` to schedule completion, and handle its error if the loop has shut down.
 4. On the loop, take the pending response by ID. If it is gone, discard the result. Otherwise complete it once.
 
-For an implementation, read the [deferred HTTP example](https://github.com/GenrikhFetischev/uwebsockets_rs/blob/a8d71ac772c193dc222bd2efb2948695c000335b/examples/http.rs). If most handlers need to await work, the [Tokio wrapper](http.html) handles this handoff for you.
+For an implementation, read the [deferred HTTP example](https://github.com/GenrikhFetischev/uwebsockets_rs/blob/19efff0e7605610296c57ab04c1dd54f8380b387/examples/http.rs). If most handlers need to await work, the [Tokio wrapper](http.html) handles this handoff for you.
 
 @ref uwebsockets_rs

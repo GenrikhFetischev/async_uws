@@ -10,7 +10,7 @@ const pages = [
  ['websocket','WebSocket echo','Async tutorials','WebSocket echo','Serve HTTP and WebSockets on one listener, then test a full message round trip.'],
  ['sync','Sync callbacks','Under the hood','The synchronous API','Use uwebsockets_rs to handle requests directly on the native loop.'],
  ['native','Native builds & FFI','Under the hood','Native builds and FFI','Understand libuwebsockets-sys, choose Cargo features and install an ABI 2 library.'],
- ['migration','Upgrade to 0.2.0','Maintenance','Upgrade from 0.1 to 0.2','Move the three crates together, check native compatibility and diagnose common build failures.']
+ ['migration','Upgrade to 0.2.1','Maintenance','Upgrade to 0.2.1','Move the three crates together, check native compatibility and diagnose common build failures.']
 ];
 const crates = [
  ['async_uws','Tokio','Use async handlers, shared state and typed WebSocket messages.','quickstart'],
@@ -33,7 +33,7 @@ const paths = {
 };
 const icon = k=>`<svg aria-hidden="true" viewBox="0 0 24 24"><path d="${paths[k]}"/></svg>`;
 const escape=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
-const refs=n=>`<div class="refs"><a href="https://docs.rs/${n}/0.2.0/">API reference ${icon('out')}</a><a href="https://crates.io/crates/${n}/0.2.0">crates.io ${icon('out')}</a><a href="${github+n}">Repository ${icon('out')}</a></div>`;
+const refs=n=>`<div class="refs"><a href="https://docs.rs/${n}/0.2.1/">API reference ${icon('out')}</a><a href="https://crates.io/crates/${n}/0.2.1">crates.io ${icon('out')}</a><a href="${github+n}">Repository ${icon('out')}</a></div>`;
 const cards='<div class="cards">'+crates.map(([n,type,desc,id],i)=>`<a href="${id}.html"><span class="type"><b>0${i+1}</b> ${type} ${icon('arrow')}</span><strong>${n}</strong><span>${desc}</span></a>`).join('')+'</div>';
 const slug=t=>t.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/-$/,'');
 const search=[];
@@ -69,17 +69,17 @@ for(const [i,[id,label,group,title,desc]] of pages.entries()){
 <body><a class="skip" href="#content">Skip to content</a>
 <header><div class="top">
 <button id="menu" aria-label="Toggle navigation" aria-expanded="false" aria-controls="side">${icon('menu')}</button>
-<a class="brand" href="index.html"><img width="34" height="34" src="mark.svg" alt="">uWS <span>Rust</span></a><span class="version">v0.2.0</span>
+<a class="brand" href="index.html"><img width="34" height="34" src="mark.svg" alt="">uWS <span>Rust</span></a><span class="version">v0.2.1</span>
 <button id="search" aria-label="Search documentation">${icon('search')}<span>Search documentation</span><kbd>/</kbd></button>
 <button id="theme" aria-label="Switch color theme">${icon('moon')}</button>
 <a class="repo" href="${github}async_uws/tree/gh-pages">GitHub ${icon('out')}</a>
 </div></header>
 <div class="layout ${home?'home':''}">
-<nav id="side" aria-label="Guide">${nav}<h3>API reference</h3>${crates.map(([n])=>`<a class="api" href="https://docs.rs/${n}/0.2.0/">${n}${icon('out')}</a>`).join('')}</nav>
+<nav id="side" aria-label="Guide">${nav}<h3>API reference</h3>${crates.map(([n])=>`<a class="api" href="https://docs.rs/${n}/0.2.1/">${n}${icon('out')}</a>`).join('')}</nav>
 <main id="content">
 ${home?`<div class="hero"><div><div class="overline">Rust developer guide</div><h1>uWebSockets<br>for <em>Rust</em></h1><p>${desc}</p><a class="cta" href="quickstart.html">Start building ${icon('arrow')}</a></div><img src="stack.svg" alt="The three layers, from async handlers down to the native C bridge"></div>`:`<div class="intro"><div class="overline">${group}</div><h1>${title}</h1><p>${desc}</p></div>`}
 <article>${article}</article><div class="pager">${pager}</div>
-<footer><span>uWS Rust · 0.2.0</span><a href="${github}async_uws/blob/gh-pages/src/${id}.md">Page source ${icon('out')}</a></footer>
+<footer><span>uWS Rust · 0.2.1</span><a href="${github}async_uws/blob/gh-pages/src/${id}.md">Page source ${icon('out')}</a></footer>
 </main>
 ${home?'':'<aside><h3>On this page</h3>'+toc.map(([a,t])=>'<a href="#'+a+'">'+t+'</a>').join('')+'</aside>'}
 </div><dialog aria-label="Search the guide"><form method="dialog">${icon('search')}<input type="search" placeholder="Search pages and examples" aria-label="Search pages and examples"><button>Esc</button></form><div id="results"></div></dialog></body></html>`);

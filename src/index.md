@@ -16,4 +16,4 @@ The response travels back to the event loop for writing. That division explains 
 - **Integrating an existing event loop?** Start with [callbacks and socket lifetimes](sync.html).
 - **Maintaining a native installation?** Check [build modes and ABI compatibility](native.html) before changing any headers.
 
-All examples target the published **0.2.0** stack. For existing applications, see [upgrading from 0.1](migration.html).
+All examples target the published **0.2.1** stack. For existing applications, see [upgrading from 0.1](migration.html).

@@ -1,25 +1,19 @@
 ## Install the prerequisites
 
-Use stable Rust with Cargo. If you need the toolchain, follow [Rust’s installation guide](https://www.rust-lang.org/tools/install). The default build compiles the bundled engine and C bridge. Your machine still supplies the compiler, libclang, libuv, zlib and OpenSSL.
+Use stable Rust with Cargo. If you need the toolchain, follow [Rust’s installation guide](https://www.rust-lang.org/tools/install). This tutorial uses the `bundled` feature introduced in 0.2.1. Cargo builds libuv, zlib and OpenSSL from source alongside the engine. You need C11 and C++17 compilers, libclang, Perl and Make.
 
 ### Debian or Ubuntu
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libclang-dev \
-  libuv1-dev libssl-dev zlib1g-dev
+sudo apt-get install -y build-essential libclang-dev perl
 ```
 
 ### macOS
 
-Install Xcode Command Line Tools with `xcode-select --install` if needed. Then use [Homebrew](https://brew.sh/).
+Install Xcode Command Line Tools with `xcode-select --install` if needed. Check that `perl -v` and `make --version` work in your shell.
 
-```bash
-brew install pkg-config libuv openssl@3
-export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-```
-
-Check discovery with `pkg-config --modversion libuv openssl zlib`. The tested platforms are macOS and Linux on Intel/AMD and ARM64. Windows is currently unsupported.
+If you already have the system libraries, use the [default build](native.html#use-system-dependencies) to save compilation time. Windows is currently unsupported.
 
 ## Create a project
 

@@ -1,6 +1,12 @@
+## Updating from 0.2.0
+
+Version 0.2.1 keeps ABI 2 and the existing defaults. To build libuv, zlib and OpenSSL from source, enable `bundled` as shown in the [quickstart](quickstart.html). See [build modes](native.html#select-a-build-mode) for plain HTTP and individual library options.
+
+The steps below cover the move from 0.1 to 0.2.
+
 ## Upgrade the dependency graph
 
-Update every direct dependency on `async_uws`, `uwebsockets_rs` and `libuwebsockets-sys` to `0.2.0` together. Keep only the crates you use directly. Cargo treats 0.1 and 0.2 as incompatible, and a single graph can have only one provider with `links = "uwebsockets"`.
+Update every direct dependency on `async_uws`, `uwebsockets_rs` and `libuwebsockets-sys` to `0.2.1` together. Keep only the crates you use directly. Cargo treats 0.1 and 0.2 as incompatible, and a single graph can have only one provider with `links = "uwebsockets"`.
 
 ```bash
 cargo build
@@ -9,7 +15,7 @@ cargo tree -e features -i libuwebsockets-sys
 cargo test --locked
 ```
 
-Review the resulting lockfile. You should see one `libuwebsockets-sys v0.2.0` shared by both wrappers if you use both. Cargo combines features across dependencies. If you intended a plain build, check that no dependency enables TLS.
+Review the resulting lockfile. You should see one `libuwebsockets-sys v0.2.1` shared by both wrappers if you use both. Cargo combines features across dependencies. If you intended a plain build, check that no dependency enables TLS.
 
 ## Rebuild native consumers
 

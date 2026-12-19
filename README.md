@@ -2,13 +2,13 @@
 
 [Open the guide](https://genrikhfetischev.github.io/async_uws/)
 
-This branch hosts the shared 0.2.0 guide for async_uws, uwebsockets_rs and libuwebsockets-sys. GitHub Pages serves the static files in `docs/` from this branch. Crate development stays on its own branches.
+This branch hosts the shared 0.2.1 guide for async_uws, uwebsockets_rs and libuwebsockets-sys. GitHub Pages serves the static files in `docs/` from this branch. Crate development stays on its own branches.
 
 ## Contributing
 
 Edit Markdown files in `src/`. The page order, titles and navigation live in `build.mjs`. An `@include hello.rs` line embeds the tested source from `examples/`. The `@ref` and `@cards` directives generate reference links and the crate selector.
 
-Use Node.js 24 and npm. The example checks also need Python 3, Rust, the native dependencies described in the quickstart and available loopback ports 8080 and 8081.
+Use Node.js 24 and npm. The example checks also need Python 3, Rust, the native dependencies described in the quickstart and permission to listen on loopback ports.
 
 ```sh
 npm ci --ignore-scripts

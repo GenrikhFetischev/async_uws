@@ -39,6 +39,7 @@ jobs:
       - name: Test and Clippy
         run: |
           cargo test --locked
+          PKG_CONFIG=false cargo test --locked --features bundled
           cargo clippy --locked --all-targets -- -D warnings
 
   asan:

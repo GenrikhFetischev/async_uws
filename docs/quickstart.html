@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Your first HTTP server · uWS Rust</title><meta name="description" content="Run a local Rust server, send a request and shut it down cleanly with async_uws.">
+<link rel="icon" href="mark.svg"><link rel="stylesheet" href="style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.uwsTheme||'light'}catch{}</script>
+<script defer src="search.js"></script><script defer src="app.js"></script></head>
+<body><a class="skip" href="#content">Skip to content</a>
+<header><div class="top">
+<button id="menu" aria-label="Toggle navigation" aria-expanded="false" aria-controls="side"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+<a class="brand" href="index.html"><img width="34" height="34" src="mark.svg" alt="">uWS <span>Rust</span></a><span class="version">v0.2.0</span>
+<button id="search" aria-label="Search documentation"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg><span>Search documentation</span><kbd>/</kbd></button>
+<button id="theme" aria-label="Switch color theme"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></svg></button>
+<a class="repo" href="https://github.com/GenrikhFetischev/async_uws/tree/gh-pages">GitHub <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+</div></header>
+<div class="layout ">
+<nav id="side" aria-label="Guide"><h3>Start here</h3><a  href="index.html"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg>Overview</a><a aria-current="page" href="quickstart.html"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3l15 9-15 9z"/></svg>Quickstart</a><h3>Async tutorials</h3><a  href="http.html"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16l-4-4M20 17H4l4 4"/></svg>HTTP & shared state</a><a  href="websocket.html"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 10-13h-8z"/></svg>WebSocket echo</a><h3>Under the hood</h3><a  href="sync.html"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 1 3 6 M4 5v7h6"/></svg>Sync callbacks</a><a  href="native.html"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5h14v14H5z M9 9h6v6H9z M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></svg>Native builds & FFI</a><h3>Maintenance</h3><a  href="migration.html"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>Upgrade to 0.2.0</a><h3>API reference</h3><a class="api" href="https://docs.rs/async_uws/0.2.0/">async_uws<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></svg></a><a class="api" href="https://docs.rs/uwebsockets_rs/0.2.0/">uwebsockets_rs<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></svg></a><a class="api" href="https://docs.rs/libuwebsockets-sys/0.2.0/">libuwebsockets-sys<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></svg></a></nav>
+<main id="content">
+<div class="intro"><div class="overline">Start here</div><h1>Your first HTTP server</h1><p>Run a local Rust server, send a request and shut it down cleanly with async_uws.</p></div>
+<article><h2 id="install-the-prerequisites"><a href="#install-the-prerequisites">Install the prerequisites</a></h2><p>Use stable Rust with Cargo. If you need the toolchain, follow <a href="https://www.rust-lang.org/tools/install">Rust’s installation guide</a>. The default build compiles the bundled engine and C bridge. Your machine still supplies the compiler, libclang, libuv, zlib and OpenSSL.</p>
+<h3 id="debian-or-ubuntu"><a href="#debian-or-ubuntu">Debian or Ubuntu</a></h3><div class="sample"><div><span>Terminal</span><button class="copy"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 9h11v12H9z M15 6V3H4v12h2"/></svg><span>Copy</span></button></div><pre tabindex="0"><code><span class="hljs-built_in">sudo</span> apt-get update
+<span class="hljs-built_in">sudo</span> apt-get install <span class="hljs-attr">-y</span> build-essential pkg-config libclang-dev \
+  libuv1-dev libssl-dev zlib1g-dev</code></pre></div><h3 id="macos"><a href="#macos">macOS</a></h3><p>Install Xcode Command Line Tools with <code>xcode-select --install</code> if needed. Then use <a href="https://brew.sh/">Homebrew</a>.</p>
+<div class="sample"><div><span>Terminal</span><button class="copy"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 9h11v12H9z M15 6V3H4v12h2"/></svg><span>Copy</span></button></div><pre tabindex="0"><code>brew install pkg-config libuv openssl@3
+<span class="hljs-built_in">export</span> PKG_CONFIG_PATH=<span class="hljs-string">&quot;<span class="hljs-subst">$(brew --prefix openssl@3)</span>/lib/pkgconfig:<span class="hljs-variable">${PKG_CONFIG_PATH:-}</span>&quot;</span></code></pre></div><p>Check discovery with <code>pkg-config --modversion libuv openssl zlib</code>. The tested platforms are macOS and Linux on Intel/AMD and ARM64. Windows is currently unsupported.</p>
+<h2 id="create-a-project"><a href="#create-a-project">Create a project</a></h2><div class="sample"><div><span>Terminal</span><button class="copy"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 9h11v12H9z M15 6V3H4v12h2"/></svg><span>Copy</span></button></div><pre tabindex="0"><code>cargo new hello-uws
+<span class="hljs-built_in">cd</span> hello-uws</code></pre></div><p>Replace the existing <code>[dependencies]</code> section in <code>Cargo.toml</code> with the following. Tokio provides the async runtime and the Ctrl+C signal handler.</p>
+<div class="sample"><div><span>Cargo.toml</span><button class="copy"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 9h11v12H9z M15 6V3H4v12h2"/></svg><span>Copy</span></button></div><pre tabindex="0"><code><span class="hljs-section">[dependencies]</span>
+<span class="hljs-attr">async_uws</span> = <span class="hljs-string">&quot;0.2.0&quot;</span>
+<span class="hljs-attr">tokio</span> = { version = <span class="hljs-string">&quot;1&quot;</span>, features = [<span class="hljs-string">&quot;macros&quot;</span>, <span class="hljs-string">&quot;rt-multi-thread&quot;</span>, <span class="hljs-string">&quot;signal&quot;</span>] }</code></pre></div><h2 id="serve-a-request"><a href="#serve-a-request">Serve a request</a></h2><p>Replace <code>src/main.rs</code> with this program. The server listens only on your machine.</p>
+<div class="sample"><div><span>src/main.rs</span><button class="copy"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 9h11v12H9z M15 6V3H4v12h2"/></svg><span>Copy</span></button></div><pre tabindex="0"><code><span class="hljs-keyword">use</span> async_uws::{App, Request};
+
+<span class="hljs-meta">#[tokio::main]</span>
+<span class="hljs-keyword">async</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">main</span>() <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">Box</span>&lt;<span class="hljs-keyword">dyn</span> std::error::Error&gt;&gt; {
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">server</span> = App::<span class="hljs-title function_ invoke__">new</span>()
+        .<span class="hljs-title function_ invoke__">get</span>(<span class="hljs-string">&quot;/&quot;</span>, |_: Request| <span class="hljs-keyword">async</span> { <span class="hljs-string">&quot;Hello, Rust!&quot;</span> })
+        .<span class="hljs-title function_ invoke__">bind</span>(<span class="hljs-string">&quot;127.0.0.1:8080&quot;</span>)
+        .<span class="hljs-keyword">await</span>?;
+
+    <span class="hljs-built_in">println!</span>(<span class="hljs-string">&quot;Listening on {}&quot;</span>, server.<span class="hljs-title function_ invoke__">local_addr</span>());
+    tokio::signal::<span class="hljs-title function_ invoke__">ctrl_c</span>().<span class="hljs-keyword">await</span>?;
+    server.<span class="hljs-title function_ invoke__">shutdown</span>().<span class="hljs-keyword">await</span>?;
+    <span class="hljs-title function_ invoke__">Ok</span>(())
+}</code></pre></div><p><code>App::new()</code> starts a configuration builder. The <code>get</code> call registers a route and its handler. Rust can turn the returned string into an HTTP response because it implements <code>IntoResponse</code>. The <code>bind</code> future starts the server and returns a handle once the listener is ready.</p>
+<h2 id="run-and-verify"><a href="#run-and-verify">Run and verify</a></h2><p>In the project directory, run <code>cargo run</code>. The first build compiles C and C++ sources and generates Rust bindings. Wait for <code>Listening on 127.0.0.1:8080</code>, then use a second terminal.</p>
+<div class="sample"><div><span>Terminal</span><button class="copy"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 9h11v12H9z M15 6V3H4v12h2"/></svg><span>Copy</span></button></div><pre tabindex="0"><code>curl <span class="hljs-attr">-i</span> http://127.0.0.1:8080/</code></pre></div><p>Look for <strong>200 OK</strong> and the body <code>Hello, Rust!</code>. Press <strong>Ctrl+C</strong> in the server terminal. The program awaits shutdown before it exits.</p>
+<blockquote>
+<p>If the port is busy, change <code>8080</code> in both the code and the curl command. In tests, bind to <code>127.0.0.1:0</code> and read <code>server.local_addr()</code> to use an available port.</p>
+</blockquote>
+<p>Next, keep this project and replace the handler with a <a href="http.html">visit counter and POST endpoint</a>.</p>
+</article><div class="pager"><a href="index.html"><small>Previous</small>Overview <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a><a href="http.html"><small>Next</small>HTTP & shared state <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a></div>
+<footer><span>uWS Rust · 0.2.0</span><a href="https://github.com/GenrikhFetischev/async_uws/blob/gh-pages/src/quickstart.md">Page source <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></svg></a></footer>
+</main>
+<aside><h3>On this page</h3><a href="#install-the-prerequisites">Install the prerequisites</a><a href="#create-a-project">Create a project</a><a href="#serve-a-request">Serve a request</a><a href="#run-and-verify">Run and verify</a></aside>
+</div><dialog aria-label="Search the guide"><form method="dialog"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg><input type="search" placeholder="Search pages and examples" aria-label="Search pages and examples"><button>Esc</button></form><div id="results"></div></dialog></body></html>

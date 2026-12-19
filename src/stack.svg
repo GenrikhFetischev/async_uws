@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 330">
+<defs>
+ <path id="face" d="M-112 0 0-55 112 0 0 55Z"/>
+ <path id="edge" d="M-112 0 0 55 112 0V13L0 68-112 13ZM0 55V68"/>
+ <pattern id="dots" width="9" height="9" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1" fill="#243d43" opacity=".3"/></pattern>
+</defs>
+<g stroke="#20393d" stroke-width="1.7" stroke-linejoin="round">
+ <g stroke-dasharray="4 5" fill="none" opacity=".64"><path d="M48 54V250 M272 50V225 M160 12V300M20 215L320 67M12 95L335 254"/></g>
+ <use href="#face" x="160" y="243" fill="url(#dots)" stroke="none"/>
+ <g transform="translate(160 218)"><use href="#edge" fill="#16292f"/><use href="#face" fill="#40606a"/><path d="M-65 0 0-32 65 0 0 32Z" fill="none" stroke="#adced2" stroke-dasharray="4 4"/></g>
+ <g transform="translate(160 152)"><use href="#edge" fill="#329e93"/><use href="#face" fill="#91dfc6"/><path d="M-74 0 0 36 74 0" fill="none" stroke="#329e93"/></g>
+ <g transform="translate(160 86)"><use href="#edge" fill="#ed5d28"/><use href="#face" fill="#ff9565"/>
+ <g fill="none" stroke="#fff9ec" stroke-width="6"><path d="M-43-1 0 20 44-1M-43-15 0 6 44-15"/></g></g>
+ <g fill="none" stroke-width="1.2"><path d="M250 85H304M250 152H304M250 218H304"/><g fill="#20393d"><circle cx="250" cy="85" r="3"/><circle cx="250" cy="152" r="3"/><circle cx="250" cy="218" r="3"/></g></g>
+</g>
+<g font-family="monospace" font-size="12" font-weight="bold" letter-spacing="1.2" fill="#20393d"><text x="313" y="89">ASYNC</text><text x="313" y="156">SYNC</text><text x="313" y="222">FFI</text></g>
+</svg>

@@ -1,0 +1,2 @@
+[dependencies]
+uwebsockets_rs = "0.2.0"

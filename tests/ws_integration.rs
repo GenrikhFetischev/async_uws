@@ -14,6 +14,59 @@ use tokio_tungstenite::tungstenite::Message;
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn repeated_server_shutdown_releases_echo_routes_with_active_clients() {
+    use async_uws::{App, WebSocket};
+
+    timeout(TEST_TIMEOUT, async {
+        for round in 0..8 {
+            let state = Arc::new(round);
+            let captured = Arc::downgrade(&state);
+            let server = App::new()
+                .ws("/echo", move |mut socket: WebSocket| {
+                    let state = state.clone();
+                    async move {
+                        socket
+                            .send(async_uws::Message::Text(format!("ready {state}")))
+                            .await?;
+                        while let Some(message) = socket.recv().await {
+                            socket.send(message).await?;
+                        }
+                        Ok(())
+                    }
+                })
+                .bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            let url = format!("ws://{}/echo", server.local_addr());
+            let (mut client, _) = connect_async(url).await.unwrap();
+            assert_eq!(
+                client.next().await.unwrap().unwrap(),
+                Message::Text(format!("ready {round}"))
+            );
+            for sequence in 0..16 {
+                let frame = if sequence % 2 == 0 {
+                    Message::Text(format!("{round}/{sequence}"))
+                } else {
+                    Message::Binary(vec![sequence; 4096])
+                };
+                client.send(frame.clone()).await.unwrap();
+                assert_eq!(client.next().await.unwrap().unwrap(), frame);
+            }
+
+            // Keep the peer alive until shutdown has joined the server.
+            server.shutdown().await.unwrap();
+            assert!(
+                captured.upgrade().is_none(),
+                "route retained in round {round}"
+            );
+            drop(client);
+        }
+    })
+    .await
+    .expect("repeated WebSocket shutdown timed out");
+}
+
+#[tokio::test]
 async fn disconnected_sessions_release_data_while_server_is_running() {
     use async_uws::{App, UpgradeDecision};
     use std::sync::atomic::{AtomicUsize, Ordering};
